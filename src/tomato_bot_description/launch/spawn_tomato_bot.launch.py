@@ -41,6 +41,7 @@ def generate_launch_description():
     x = LaunchConfiguration('x')
     y = LaunchConfiguration('y')
     z = LaunchConfiguration('z')
+    yaw = LaunchConfiguration('yaw')
     spawn_robot = LaunchConfiguration('spawn_robot')
     use_sim_time = LaunchConfiguration('use_sim_time')
     base_x = LaunchConfiguration('base_x')
@@ -56,6 +57,9 @@ def generate_launch_description():
     declare_z_cmd = DeclareLaunchArgument(
         name='z', default_value='0.25',
         description='Z coordinate of the robot above the ground')
+    declare_yaw_cmd = DeclareLaunchArgument(
+        name='yaw', default_value='0.0',
+        description='Yaw of the robot (radians)')
     declare_spawn_robot_cmd = DeclareLaunchArgument(
         name='spawn_robot', default_value='true',
         description='Whether to spawn the robot')
@@ -102,6 +106,7 @@ def generate_launch_description():
             '-topic', 'robot_description',
             '-entity', 'tomato_bot',
             '-x', x, '-y', y, '-z', z,
+            '-Y', yaw,
             '-timeout', '120.0'
         ],
         output='screen',
@@ -126,6 +131,7 @@ def generate_launch_description():
         declare_x_cmd,
         declare_y_cmd,
         declare_z_cmd,
+        declare_yaw_cmd,
         declare_spawn_robot_cmd,
         declare_use_sim_time_cmd,
         declare_base_x_cmd,

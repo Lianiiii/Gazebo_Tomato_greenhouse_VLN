@@ -1,0 +1,9 @@
+{
+  "scene_id": "agri_greenhouse_dual/dual_0",
+  "world": "short_metal_4pack_dual",
+  "frame": "odom",
+  "task": "pointgoal",
+  "tags": ["greenhouse", "dual", "cross_shed", "topology"],
+  "success_dist_m": 1.0,
+  "notes": "跨棚 episode 下一轮按门口/桥路径采样"
+}

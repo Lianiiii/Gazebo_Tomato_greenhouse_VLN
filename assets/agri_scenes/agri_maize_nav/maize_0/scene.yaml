@@ -1,0 +1,18 @@
+# 玉米田：virtual_maize_field Classic 生成世界
+scene_id: agri_maize_nav/maize_0
+launcher: run_tomato_bot_test.sh
+scene_arg: maize
+world_path: ~/.ros/virtual_maize_field/generated.world
+generator:
+  package: virtual_maize_field
+  config: agri_nav_mini_seed42
+  seed: 42
+  command: ros2 run virtual_maize_field generate_world agri_nav_mini_seed42
+spawn:
+  source: ~/.ros/virtual_maize_field/robot_spawner.launch.py
+  note: 由生成器写入；启动脚本解析后传给 TomatoBot spawn
+robot: tomato_bot
+task: pointgoal
+assets:
+  models: share/virtual_maize_field/models
+  media: share/virtual_maize_field/Media/models

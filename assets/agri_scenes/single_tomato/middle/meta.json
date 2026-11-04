@@ -1,0 +1,30 @@
+{
+  "scene_id": "single_tomato/middle",
+  "world": "short_metal_4pack",
+  "frame": "world",
+  "task": "pointgoal",
+  "difficulty": "middle",
+  "tags": [
+    "greenhouse",
+    "single",
+    "tomato",
+    "middle"
+  ],
+  "success_dist_m": 1.0,
+  "num_episodes": 6,
+  "distance_m": {
+    "mean": 10.235677541979262,
+    "min": 4.49944430954268,
+    "max": 15.171816539071813
+  },
+  "npy": "pointgoal_start_goal_pairs.npy",
+  "npy_columns": [
+    "start_x",
+    "start_y",
+    "goal_x",
+    "goal_y",
+    "init_yaw"
+  ],
+  "source_xlsx": "docs/基本信息/单个番茄-难度等级-起点目标位置.xlsx",
+  "notes": "坐标来自键盘遥操作采样的 /odom；评测时 SetEntityState 复位并用 odom 补偿 goal"
+}

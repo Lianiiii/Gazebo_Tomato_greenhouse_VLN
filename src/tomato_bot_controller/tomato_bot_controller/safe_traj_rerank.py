@@ -261,6 +261,42 @@ def preferred_rotate_sign(
     return 1 if left_score >= right_score else -1
 
 
+def front_corridor_clearance(
+    bev: BevCost,
+    x0: float = 0.25,
+    x1: float = 1.5,
+    y_half_corridor: float = 0.35,
+) -> float:
+    """前方窄走廊的 BEV 距离场最小值（米）；无有效格子则 0。
+
+    用于全拒旋转时判断「是否已经转到可前进朝向」：候选轨迹可能全是短塌缩轨，
+    clearance 会一直低于阈值，但车头前方走廊本身已经空了。
+    """
+    if bev.dist.size == 0:
+        return 0.0
+    x_lo = max(0.0, float(x0))
+    x_hi = min(float(bev.x_max), float(x1))
+    y_half = min(float(bev.y_half), float(y_half_corridor))
+    if x_hi <= x_lo or y_half <= 0.0:
+        return 0.0
+    r0 = int(np.floor(x_lo / float(bev.res)))
+    r1 = int(np.ceil(x_hi / float(bev.res)))
+    c0 = int(np.floor((-y_half + float(bev.y_half)) / float(bev.res)))
+    c1 = int(np.ceil((y_half + float(bev.y_half)) / float(bev.res)))
+    h, w = bev.shape
+    r0 = max(0, min(h, r0))
+    r1 = max(0, min(h, r1))
+    c0 = max(0, min(w, c0))
+    c1 = max(0, min(w, c1))
+    if r1 <= r0 or c1 <= c0:
+        return 0.0
+    patch = bev.dist[r0:r1, c0:c1]
+    if patch.size == 0:
+        return 0.0
+    val = float(np.min(patch))
+    return val if np.isfinite(val) else 0.0
+
+
 def _squeeze_trajs(all_traj: np.ndarray) -> np.ndarray:
     """统一为 (N,T,C)。"""
     trajs = np.asarray(all_traj)
@@ -290,15 +326,18 @@ def rerank_trajectories(
     fallback_clearance_eps: float = 0.02,
     clearance_horizon: float = 1.5,
     goal_y: Optional[float] = None,
+    front_free_min: float = 0.20,
 ) -> RerankResult:
     """对 16 条候选做 hard reject + soft fuse 重排。
 
     mode:
       - raw: 等价 critic argmax，不做 reject（便于单测；线上客户端可短路）
       - critic / clearance / fused: 先 clearance < clearance_min 硬拒绝，再按模式选
-    全拒 fallback: 一律 debug['rotate']=True（不再降速爬最差轨，避免左右摆）；
-    rotate_sign 由 BEV 空旷度 + goal 侧写入（+1 左/-1 右）。
-    fallback_clearance_eps / fallback_v_scale 保留兼容，全拒时不再用于爬行分支。
+    全拒 fallback:
+      1) 若前方窄走廊 BEV 已空旷（front_corridor_clearance >= front_free_min），
+         强制退出旋转，改跟 critic top-1 前进（短塌缩轨会导致 clearance 永远过不了阈值）。
+      2) 否则原地旋转探路；rotate_sign 由 BEV 空旷度 + goal 侧写入。
+    fallback_clearance_eps / fallback_v_scale 保留兼容。
     """
     mode = str(mode).strip().lower()
     if mode not in ("raw", "critic", "clearance", "fused"):
@@ -323,6 +362,8 @@ def rerank_trajectories(
         "rotate": False,
         "n_reject": 0,
         "n_survivor": 0,
+        "front_clearance": 0.0,
+        "force_forward": False,
     }
 
     if mode == "raw":
@@ -361,11 +402,31 @@ def rerank_trajectories(
     debug["n_reject"] = int(rejected_mask.sum())
     debug["n_survivor"] = int(survivors.size)
     debug["max_clearance"] = float(np.max(clearances)) if n > 0 else 0.0
+    front_clear = front_corridor_clearance(bev)
+    debug["front_clearance"] = float(front_clear)
 
     if survivors.size == 0:
-        # 全拒：只原地旋转探路，不再选「最不差」轨降速爬行（那是左右摆的主因之一）
-        chosen_idx = int(np.argmax(clearances))
         _ = fallback_v_scale, fallback_clearance_eps  # 兼容旧 CLI/单测参数
+        # 前方走廊已空：短塌缩轨仍可能全拒，强制跟 critic top-1 前进，退出无限转
+        if float(front_clear) >= float(front_free_min):
+            chosen_idx = int(np.argmax(values))
+            fused_scores[chosen_idx] = float(values[chosen_idx])
+            debug["fallback"] = True
+            debug["rotate"] = False
+            debug["force_forward"] = True
+            debug["chosen_clearance"] = float(clearances[chosen_idx])
+            return RerankResult(
+                traj_cam=np.asarray(trajs[chosen_idx]),
+                chosen_idx=chosen_idx,
+                clearances=clearances,
+                fused_scores=fused_scores,
+                rejected_mask=rejected_mask,
+                v_max_scale=1.0,
+                debug=debug,
+            )
+
+        # 前方仍堵：只原地旋转探路
+        chosen_idx = int(np.argmax(clearances))
         rotate_sign = preferred_rotate_sign(bev, goal_y=goal_y)
         fused_scores[chosen_idx] = float(clearances[chosen_idx])
         debug["fallback"] = True

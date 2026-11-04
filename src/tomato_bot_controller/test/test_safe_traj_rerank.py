@@ -13,6 +13,7 @@ from tomato_bot_controller.safe_traj_rerank import (
     BevCost,
     clearances_for_trajectories,
     depth_to_bev_cost,
+    front_corridor_clearance,
     preferred_rotate_sign,
     rerank_trajectories,
     trajectory_clearance,
@@ -302,3 +303,40 @@ def test_preferred_rotate_sign_goal_bias_when_sides_close():
     bev = depth_to_bev_cost(depth, K, res=0.05, x_max=4.0, y_half=2.0)
     assert preferred_rotate_sign(bev, goal_y=0.5, free_margin=0.5) == 1
     assert preferred_rotate_sign(bev, goal_y=-0.5, free_margin=0.5) == -1
+
+
+def test_front_corridor_force_forward_when_all_reject():
+    """前方走廊已空但候选轨近场采不到点仍全拒时，应 force_forward 跟 critic top-1。
+
+    用 horizon 外的短轨制造 clearance=0（全拒），空深度保证 front_corridor 空旷。
+    """
+    K = _intrinsic()
+    depth = np.zeros((480, 640), dtype=np.float32)
+    # 采样点全在默认 clearance_horizon=1.5m 之外 → 未采样 → clearance 0 → 全拒
+    trajs = np.stack(
+        [
+            np.array([[2.0, 0.0], [2.1, 0.0]], dtype=np.float64),
+            np.array([[2.0, 0.05], [2.1, 0.05]], dtype=np.float64),
+        ],
+        axis=0,
+    )
+    values = np.array([0.2, 0.9], dtype=np.float64)
+    geom = RobotGeom(inflate=0.05, wheel_separation=0.22)
+    bev = depth_to_bev_cost(depth, K, res=0.05, x_max=4.0, y_half=2.0)
+    assert front_corridor_clearance(bev) >= 0.20
+
+    rr = rerank_trajectories(
+        trajs,
+        values,
+        depth,
+        K,
+        geom,
+        mode="fused",
+        clearance_min=10.0,
+        front_free_min=0.20,
+    )
+    assert bool(rr.debug.get("fallback"))
+    assert bool(rr.debug.get("force_forward"))
+    assert not bool(rr.debug.get("rotate"))
+    assert rr.chosen_idx == 1
+    assert rr.v_max_scale == pytest.approx(1.0)

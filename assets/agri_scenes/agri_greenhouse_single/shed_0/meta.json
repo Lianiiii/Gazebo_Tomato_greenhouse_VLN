@@ -1,0 +1,9 @@
+{
+  "scene_id": "agri_greenhouse_single/shed_0",
+  "world": "short_metal_4pack",
+  "frame": "odom",
+  "task": "pointgoal",
+  "tags": ["greenhouse", "single", "narrow_aisle", "metal"],
+  "success_dist_m": 1.0,
+  "notes": "episode npy 下一轮补齐；默认 spawn 在过道"
+}

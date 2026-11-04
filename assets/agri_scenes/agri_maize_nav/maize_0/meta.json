@@ -1,0 +1,12 @@
+{
+  "scene_id": "agri_maize_nav/maize_0",
+  "world": "virtual_maize_field/generated.world",
+  "frame": "odom",
+  "task": "pointgoal",
+  "tags": ["maize", "row_crop", "outdoor_field", "heightmap"],
+  "success_dist_m": 1.0,
+  "generator_config": "agri_nav_mini_seed42",
+  "seed": 42,
+  "license_note": "virtual_maize_field is GPLv3; kept as external worktree asset",
+  "notes": "使用 Gazebo Classic 分支 ros2；不改 tomato 栈仿真器版本"
+}

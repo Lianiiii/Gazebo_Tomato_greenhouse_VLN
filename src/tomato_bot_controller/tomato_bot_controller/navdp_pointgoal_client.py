@@ -3,8 +3,12 @@
 # 再用官方风格 MPC 跟踪返回轨迹，发布差速速度指令。
 # Phase2：可选 C1 安全重排（--safe_mode），用客户端 raw depth 对 16 条候选
 # 做左右轮迹 clearance 硬拒绝 + soft fuse，替换盲选 top-1。
-# Phase2 debug：全拒时粘滞同向旋转（BEV 空旷度 + goal 侧定符号），
-# 有 survivor 立刻解除 sticky 跟轨前进，避免来回摆/转过头。
+# Phase2 debug：全拒时粘滞同向旋转（BEV 空旷度 + goal 侧定符号）。
+# 连续 >=2 帧 survivor 才解除 sticky；force_forward 立刻走。
+# 身后 goal：仅 rel_x<=0 触发客户端 U-turn（--rear_turn_enable，默认开）。
+# C1 sticky / rear_turn 状态拆开；前方仍堵时禁止 rear_turn 抢方向盘。
+# raw/MPC 前进：控制线程求解后直接 publish /cmd_vel，避免主 executor
+# 被图像回调堵住时 10Hz timer 发不出速度（旋转路径本就直接 publish）。
 #
 # ROS 接口：
 #   订阅 /camera/image_raw (sensor_msgs/Image)  【兼容别名 /camera/color/image_raw】
@@ -33,6 +37,11 @@ from nav_msgs.msg import Odometry
 from rclpy.node import Node
 from sensor_msgs.msg import CameraInfo, Image
 
+from tomato_bot_controller.c1_control_state import (
+    is_rear_goal,
+    should_block_rear_turn,
+    update_c1_sticky,
+)
 from tomato_bot_controller.mpc_controller import MPC_Controller
 from tomato_bot_controller.robot_geometry import RobotGeom
 from tomato_bot_controller.safe_traj_rerank import rerank_trajectories
@@ -66,6 +75,11 @@ def world_goal_to_robot(goal_x, goal_y, robot_x, robot_y, robot_yaw):
     rel_x = c * dx + s * dy
     rel_y = -s * dx + c * dy
     return np.array([rel_x, rel_y], dtype=np.float64)
+
+
+def goal_bearing_robot(rel_goal):
+    """机器人系目标方位角 atan2(y,x)，前方为 0，左正右负。"""
+    return math.atan2(float(rel_goal[1]), float(rel_goal[0]))
 
 
 def intrinsic_from_fov(width=DEFAULT_WIDTH, height=DEFAULT_HEIGHT, hfov=DEFAULT_HFORD):
@@ -137,10 +151,16 @@ class NavDPPointGoalClient(Node):
         self._navigating = False  # 仅在真正开始导航后才占用 /cmd_vel
         self._last_baseline_log_t = 0.0
         self._last_safe_log_t = 0.0
+        self._last_mpc_log_t = 0.0
         self._override_cmd = None  # Phase2 fallback 原地旋转时覆盖 MPC
-        # 粘滞旋转：无 survivor 时锁定同向；有 survivor 立刻解除跟轨，避免来回摆/转过头
+        # C1 粘滞旋转（仅服务 fallback rotate，不与 rear_turn 共用符号）
+        # 连续 >=2 帧 survivor 才解除，避免单帧假通行被 rear_turn 反向抢走
         self._rotate_sticky = False
         self._rotate_sign = 1
+        self._survivor_streak = 0
+        self._last_front_clearance = float('nan')
+        self.front_free_min = float(getattr(args, 'front_free_min', 0.20))
+        self.survivor_sticky_frames = int(getattr(args, 'survivor_sticky_frames', 2))
         self.safe_mode = str(getattr(args, 'safe_mode', 'raw') or 'raw').strip().lower()
         self.clearance_min = float(getattr(args, 'clearance_min', 0.16))
         self.alpha = float(getattr(args, 'alpha', 0.5))
@@ -154,6 +174,14 @@ class NavDPPointGoalClient(Node):
         self.fallback_clearance_eps = float(getattr(args, 'fallback_clearance_eps', 0.02))
         self.fallback_w = float(getattr(args, 'fallback_w', 0.4))
         self.clearance_horizon = float(getattr(args, 'clearance_horizon', 1.5))
+        # 身后目标先行 U-turn：独立状态，不改写 C1 sticky/sign；仅 rel_x<=0 触发
+        self.rear_turn_enable = bool(getattr(args, 'rear_turn_enable', True))
+        self.rear_turn_bearing = float(getattr(args, 'rear_turn_bearing', 1.2))
+        rear_w = getattr(args, 'rear_turn_w', None)
+        # 默认贴近 keyboard_control(0.8)；仅 --rear_turn_w 显式传入时覆盖
+        self.rear_turn_w = float(0.8 if rear_w is None else rear_w)
+        self._rear_turn_active = False
+        self._last_rear_log_t = 0.0
         self._robot_geom = RobotGeom.from_defaults(
             base_x=float(getattr(args, 'robot_base_x', 0.32)),
             base_y=float(getattr(args, 'robot_base_y', 0.18)),
@@ -210,6 +238,11 @@ class NavDPPointGoalClient(Node):
         self.get_logger().info(
             f'C1 safe_mode={self.safe_mode}, clearance_min={self.clearance_min:.3f}, '
             f'alpha={self.alpha:.2f}, beta={self.beta:.2f}, inflate={self._robot_geom.inflate:.3f}'
+        )
+        self.get_logger().info(
+            f'rear_turn_enable={self.rear_turn_enable}, trigger=rel_x<=0, '
+            f'w={self.rear_turn_w:.2f}, front_free_min={self.front_free_min:.2f}, '
+            f'survivor_sticky_frames={self.survivor_sticky_frames}'
         )
         self.get_logger().info(
             '等待 RGB-D / odom / camera_info ...（未开始导航前不发布 /cmd_vel，避免抢占键盘）'
@@ -327,6 +360,56 @@ class NavDPPointGoalClient(Node):
                     self._publish_stop()
                 continue
 
+            # 身后 U-turn：独立于 C1 sticky。C1 探路中或前方仍堵时禁止抢方向盘。
+            # 触发仅 rel_x<=0（真身后）；躲障侧向大偏角不再误入。
+            block_rear = should_block_rear_turn(
+                self._rotate_sticky,
+                self._last_front_clearance,
+                front_free_min=self.front_free_min,
+            )
+            if (
+                self.rear_turn_enable
+                and not block_rear
+                and is_rear_goal(rel_goal, self.rear_turn_bearing)
+            ):
+                rear_sign = 1 if float(rel_goal[1]) >= 0.0 else -1
+                if not self._rear_turn_active:
+                    self._rear_turn_active = True
+                w_cmd = float(self.rear_turn_w) * float(rear_sign)
+                twist = Twist()
+                twist.linear.x = 0.0
+                twist.angular.z = w_cmd
+                with self._mpc_lock:
+                    self.mpc = None
+                    self._override_cmd = twist
+                    self._last_cmd = twist
+                    self._has_cmd = True
+                self._navigating = True
+                # 规划线程直接发布，避免 executor 被图像回调堵住时 timer 发不出 /cmd_vel
+                self.cmd_pub.publish(twist)
+                now = time.time()
+                if now - self._last_rear_log_t >= 1.0:
+                    self._last_rear_log_t = now
+                    bearing = goal_bearing_robot(rel_goal)
+                    self.get_logger().warn(
+                        f'rear_turn: rel_goal=({rel_goal[0]:.2f},{rel_goal[1]:.2f}) '
+                        f'bearing={math.degrees(bearing):+.1f}deg dist={dist:.2f} '
+                        f'w={w_cmd:.2f} sign={rear_sign} blocked_by_c1=0 pub=1'
+                    )
+                time.sleep(0.05)
+                continue
+
+            if self._rear_turn_active:
+                bearing = goal_bearing_robot(rel_goal)
+                self.get_logger().info(
+                    f'rear_turn exit: rel_goal=({rel_goal[0]:.2f},{rel_goal[1]:.2f}) '
+                    f'bearing={math.degrees(bearing):+.1f}deg → resume NavDP'
+                )
+                # 只清 rear_turn 自身，不动 C1 sticky/sign
+                self._rear_turn_active = False
+                with self._mpc_lock:
+                    self._override_cmd = None
+
             cam_x, cam_y, cam_yaw = camera_pose_from_base(base_x, base_y, base_yaw)
             goal_batch = rel_goal.reshape(1, 2)
             rgb_batch = rgb[None, ...]
@@ -407,6 +490,7 @@ class NavDPPointGoalClient(Node):
                             fallback_clearance_eps=self.fallback_clearance_eps,
                             clearance_horizon=self.clearance_horizon,
                             goal_y=float(rel_goal[1]),
+                            front_free_min=self.front_free_min,
                         )
                         chosen_idx = int(rr.chosen_idx)
                         chosen_clearance = float(rr.debug.get('chosen_clearance', float('nan')))
@@ -415,18 +499,31 @@ class NavDPPointGoalClient(Node):
                         fallback = bool(rr.debug.get('fallback', False))
                         v_scale = float(rr.v_max_scale)
                         want_rotate = bool(rr.debug.get('rotate', False))
+                        force_forward = bool(rr.debug.get('force_forward', False))
+                        front_clearance = float(rr.debug.get('front_clearance', float('nan')))
                         suggest_sign = int(rr.debug.get('rotate_sign', 1))
                         if suggest_sign == 0:
                             suggest_sign = 1
+                        self._last_front_clearance = front_clearance
 
-                        # 有 survivor：立刻解除 sticky，跟可走轨前进（不要转过头）。
-                        # 无 survivor：锁定同向原地转，直到 server 给出可走候选。
-                        if n_survivor > 0 and not want_rotate:
-                            self._rotate_sticky = False
-                        elif want_rotate or n_survivor == 0:
-                            if not self._rotate_sticky:
-                                self._rotate_sticky = True
-                                self._rotate_sign = 1 if suggest_sign >= 0 else -1
+                        # C1 sticky：force_forward 立刻走；连续 N 帧 survivor 才解除；
+                        # 全拒则锁同向转。rear_turn 不改写这里的 sign。
+                        (
+                            self._rotate_sticky,
+                            self._rotate_sign,
+                            self._survivor_streak,
+                            do_rotate,
+                        ) = update_c1_sticky(
+                            self._rotate_sticky,
+                            self._survivor_streak,
+                            n_survivor,
+                            want_rotate,
+                            force_forward,
+                            suggest_sign,
+                            self._rotate_sign,
+                            min_survivor_frames=self.survivor_sticky_frames,
+                        )
+                        if do_rotate:
                             w_cmd = float(self.fallback_w) * float(self._rotate_sign)
                             twist = Twist()
                             twist.linear.x = 0.0
@@ -437,6 +534,7 @@ class NavDPPointGoalClient(Node):
                                 self._last_cmd = twist
                                 self._has_cmd = True
                             self._navigating = True
+                            self.cmd_pub.publish(twist)
                             if now - self._last_safe_log_t >= 1.0:
                                 self._last_safe_log_t = now
                                 self.get_logger().warn(
@@ -444,14 +542,27 @@ class NavDPPointGoalClient(Node):
                                     f'chosen={chosen_idx} critic_argmax={critic_argmax} '
                                     f'n_reject={n_reject} n_survivor={n_survivor} '
                                     f'clearance={chosen_clearance:.3f} '
-                                    f'w={w_cmd:.2f} sign={self._rotate_sign} sticky=1'
+                                    f'front={front_clearance:.3f} '
+                                    f'w={w_cmd:.2f} sign={self._rotate_sign} '
+                                    f'sticky=1 streak={self._survivor_streak}'
                                 )
                             time.sleep(0.05)
                             continue
 
+                        # 稳定可走 / force_forward：跟轨前进，清 rear_turn 覆盖
+                        self._rear_turn_active = False
                         traj = np.asarray(rr.traj_cam)
                         if traj.ndim == 3:
                             traj = traj[0]
+                        if force_forward and now - self._last_safe_log_t >= 1.0:
+                            self._last_safe_log_t = now
+                            self.get_logger().warn(
+                                f'C1 force_forward: mode={self.safe_mode} '
+                                f'chosen={chosen_idx} critic_argmax={critic_argmax} '
+                                f'n_reject={n_reject} front={front_clearance:.3f} '
+                                f'clearance={chosen_clearance:.3f} '
+                                f'streak={self._survivor_streak}'
+                            )
 
                 if traj.shape[0] < 2:
                     self.get_logger().warn(f'轨迹点过少: {traj.shape}')
@@ -526,13 +637,14 @@ class NavDPPointGoalClient(Node):
                 self._navigating = False
                 continue
 
-            # Phase2 fallback 原地旋转：优先覆盖，不求解前进 MPC
+            # Phase2 / rear_turn 原地旋转：优先覆盖，不求解前进 MPC；直接发布防 timer 卡顿
             with self._mpc_lock:
                 override = self._override_cmd
                 if override is not None:
                     self._last_cmd = override
                     self._has_cmd = True
             if override is not None:
+                self.cmd_pub.publish(override)
                 time.sleep(0.05)
                 continue
 
@@ -554,8 +666,24 @@ class NavDPPointGoalClient(Node):
                 with self._mpc_lock:
                     self._last_cmd = twist
                     self._has_cmd = True
+                # 与 rotate/rear_turn 对齐：控制线程直接发，不依赖可能被图像回调饿死的 timer
+                self.cmd_pub.publish(twist)
+                now = time.time()
+                if now - self._last_mpc_log_t >= 1.0:
+                    self._last_mpc_log_t = now
+                    self.get_logger().info(
+                        f'MPC cmd pub: v={twist.linear.x:.3f} w={twist.angular.z:.3f} '
+                        f'mode={self.safe_mode}'
+                    )
             except Exception as exc:
                 self.get_logger().warn(f'MPC 求解失败，续发上一拍速度: {exc}')
+                with self._mpc_lock:
+                    if self._has_cmd:
+                        twist = self._last_cmd
+                    else:
+                        twist = None
+                if twist is not None:
+                    self.cmd_pub.publish(twist)
 
             time.sleep(0.05)
 
@@ -578,6 +706,9 @@ class NavDPPointGoalClient(Node):
             self._has_cmd = False
             self._override_cmd = None
         self._rotate_sticky = False
+        self._survivor_streak = 0
+        self._last_front_clearance = float('nan')
+        self._rear_turn_active = False
         self.cmd_pub.publish(stop)
 
     def destroy_node(self):
@@ -663,6 +794,36 @@ def build_arg_parser():
         type=float,
         default=0.4,
         help='fallback 原地旋转角速度(rad/s)',
+    )
+    parser.add_argument(
+        '--rear_turn_enable',
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help='身后目标（rel_x<=0）先客户端原地转向目标侧，再调用 NavDP',
+    )
+    parser.add_argument(
+        '--rear_turn_bearing',
+        type=float,
+        default=1.2,
+        help='兼容旧参数；进入 rear_turn 现仅看 rel_x<=0，不再用 bearing',
+    )
+    parser.add_argument(
+        '--rear_turn_w',
+        type=float,
+        default=None,
+        help='身后 U-turn 角速度；默认 0.8（对齐 keyboard_control）',
+    )
+    parser.add_argument(
+        '--front_free_min',
+        type=float,
+        default=0.20,
+        help='前方走廊空旷阈值(m)；低于此值时禁止 rear_turn 抢 C1 探路',
+    )
+    parser.add_argument(
+        '--survivor_sticky_frames',
+        type=int,
+        default=2,
+        help='C1 sticky 解除所需连续 survivor 帧数；1=旧行为立刻走',
     )
     return parser
 

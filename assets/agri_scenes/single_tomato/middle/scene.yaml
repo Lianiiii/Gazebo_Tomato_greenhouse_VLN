@@ -1,0 +1,15 @@
+# 单棚番茄场景（Gazebo Classic short_metal_4pack）
+scene_id: single_tomato/middle
+launcher: run_tomato_bot_test.sh
+scene_arg: single
+world_rel: worlds/short_metal_4pack/tomato_farm_short_metal_4pack_gazebo_classic.world
+world_package: tomato_farm_simulator
+spawn:
+  x: 2.0
+  y: 1.5
+  z: 0.25
+  yaw: 0.0
+robot: tomato_bot
+entity: tomato_bot
+task: pointgoal
+difficulty: middle
