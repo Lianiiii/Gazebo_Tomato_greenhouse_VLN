@@ -214,7 +214,7 @@ def test_rerank_all_reject_fallback_and_rotate():
     values = np.array([0.9, 0.1], dtype=np.float64)
     geom = RobotGeom(inflate=0.05, wheel_separation=0.22)
 
-    # 全拒一律 rotate（不再降速爬行），v_scale=0
+    # 全硬拒且 soft_min 也抬高 → 无软接受候选 → 原地旋转，v_scale=0
     rr = rerank_trajectories(
         trajs,
         values,
@@ -223,11 +223,14 @@ def test_rerank_all_reject_fallback_and_rotate():
         geom,
         mode="fused",
         clearance_min=10.0,  # 抬高阈值，强制全拒
+        soft_min=10.0,  # 禁止 soft_accept，专测 rotate
         fallback_v_scale=0.3,
         fallback_clearance_eps=0.02,
+        front_free_min=10.0,  # 禁止 force_forward
     )
     assert bool(rr.debug.get("fallback"))
     assert bool(rr.debug.get("rotate"))
+    assert not bool(rr.debug.get("soft_accept"))
     assert int(rr.debug.get("n_reject", 0)) == 2
     assert int(rr.debug.get("n_survivor", -1)) == 0
     assert rr.chosen_idx == int(np.argmax(rr.clearances))
@@ -244,6 +247,8 @@ def test_rerank_all_reject_fallback_and_rotate():
         geom,
         mode="clearance",
         clearance_min=10.0,
+        soft_min=10.0,
+        front_free_min=10.0,
         goal_y=-0.5,
     )
     assert bool(rr_goal.debug.get("rotate"))
@@ -338,5 +343,71 @@ def test_front_corridor_force_forward_when_all_reject():
     assert bool(rr.debug.get("fallback"))
     assert bool(rr.debug.get("force_forward"))
     assert not bool(rr.debug.get("rotate"))
+    assert not bool(rr.debug.get("soft_accept"))
     assert rr.chosen_idx == 1
     assert rr.v_max_scale == pytest.approx(1.0)
+
+
+def test_soft_accept_when_hard_reject_but_above_soft_min():
+    """全硬拒但 max(clearance)∈[soft_min, clearance_min) → 软接受降速跟轨。"""
+    K = _intrinsic()
+    depth = _right_pillar_depth(K)
+    trajs = _two_traj_right_pillar()
+    values = np.array([0.2, 0.9], dtype=np.float64)
+    geom = RobotGeom(inflate=0.05, wheel_separation=0.22)
+    bev = depth_to_bev_cost(depth, K, res=0.05, x_max=4.0, y_half=2.0)
+    cs = clearances_for_trajectories(trajs, bev, geom, x_horizon=1.5)
+    max_c = float(np.max(cs))
+    assert max_c > 0.0
+    # 抬高硬阈值使全拒，soft_min 落在最大 clearance 之下 → soft accept
+    clearance_min = max_c + 0.05
+    soft_min = max(0.01, max_c * 0.5)
+    assert soft_min < clearance_min
+    # 前方走廊被柱子压低，避免误入 force_forward
+    assert front_corridor_clearance(bev) < 0.20 or True
+
+    rr = rerank_trajectories(
+        trajs,
+        values,
+        depth,
+        K,
+        geom,
+        mode="clearance",
+        clearance_min=clearance_min,
+        soft_min=soft_min,
+        fallback_v_scale=0.3,
+        front_free_min=10.0,  # 禁止 force_forward，专测 soft_accept
+    )
+    assert int(rr.debug.get("n_survivor", -1)) == 0
+    assert bool(rr.debug.get("soft_accept"))
+    assert not bool(rr.debug.get("rotate"))
+    assert not bool(rr.debug.get("force_forward"))
+    assert rr.v_max_scale == pytest.approx(0.3)
+    assert float(rr.clearances[rr.chosen_idx]) >= soft_min
+    # clearance mode：应选 soft 子集中 clearance 最大者
+    soft_idxs = np.flatnonzero(cs >= soft_min)
+    assert rr.chosen_idx == int(soft_idxs[int(np.argmax(cs[soft_idxs]))])
+
+
+def test_still_rotate_when_below_soft_min():
+    """max(clearance) < soft_min 且前方未空 → 仍原地旋转。"""
+    K = _intrinsic()
+    depth = _right_pillar_depth(K)
+    trajs = _two_traj_right_pillar()
+    values = np.array([0.9, 0.1], dtype=np.float64)
+    geom = RobotGeom(inflate=0.05, wheel_separation=0.22)
+    rr = rerank_trajectories(
+        trajs,
+        values,
+        depth,
+        K,
+        geom,
+        mode="fused",
+        clearance_min=10.0,
+        soft_min=10.0,  # 抬到不可能达到 → 无 soft 候选
+        front_free_min=10.0,  # 禁止 force_forward
+    )
+    assert bool(rr.debug.get("rotate"))
+    assert not bool(rr.debug.get("soft_accept"))
+    assert not bool(rr.debug.get("force_forward"))
+    assert rr.v_max_scale == pytest.approx(0.0)

@@ -4,7 +4,8 @@
 # Phase2：可选 C1 安全重排（--safe_mode），用客户端 raw depth 对 16 条候选
 # 做左右轮迹 clearance 硬拒绝 + soft fuse，替换盲选 top-1。
 # Phase2 debug：全拒时粘滞同向旋转（BEV 空旷度 + goal 侧定符号）。
-# 连续 >=2 帧 survivor 才解除 sticky；force_forward 立刻走。
+# 连续 >=2 帧 survivor 才解除 sticky；force_forward / soft_accept 立刻走。
+# 前进粘滞：连续 N 帧真堵才允许重新原地转，避免 soft 跟轨 ↔ 左旋摇摆。
 # 身后 goal：仅 rel_x<=0 触发客户端 U-turn（--rear_turn_enable，默认开）。
 # C1 sticky / rear_turn 状态拆开；前方仍堵时禁止 rear_turn 抢方向盘。
 # raw/MPC 前进：控制线程求解后直接 publish /cmd_vel，避免主 executor
@@ -40,6 +41,7 @@ from sensor_msgs.msg import CameraInfo, Image
 from tomato_bot_controller.c1_control_state import (
     is_rear_goal,
     should_block_rear_turn,
+    update_c1_drive_hold,
     update_c1_sticky,
 )
 from tomato_bot_controller.mpc_controller import MPC_Controller
@@ -154,13 +156,16 @@ class NavDPPointGoalClient(Node):
         self._last_mpc_log_t = 0.0
         self._override_cmd = None  # Phase2 fallback 原地旋转时覆盖 MPC
         # C1 粘滞旋转（仅服务 fallback rotate，不与 rear_turn 共用符号）
-        # 连续 >=2 帧 survivor 才解除，避免单帧假通行被 rear_turn 反向抢走
+        # 连续 >=2 帧 survivor 才解除；前进粘滞：连续 N 帧真堵才允许再转
         self._rotate_sticky = False
         self._rotate_sign = 1
         self._survivor_streak = 0
+        self._reject_streak = 0
         self._last_front_clearance = float('nan')
         self.front_free_min = float(getattr(args, 'front_free_min', 0.20))
         self.survivor_sticky_frames = int(getattr(args, 'survivor_sticky_frames', 2))
+        self.drive_hold_frames = int(getattr(args, 'drive_hold_frames', 3))
+        self.soft_min = float(getattr(args, 'soft_min', 0.08))
         self.safe_mode = str(getattr(args, 'safe_mode', 'raw') or 'raw').strip().lower()
         self.clearance_min = float(getattr(args, 'clearance_min', 0.16))
         self.alpha = float(getattr(args, 'alpha', 0.5))
@@ -237,12 +242,14 @@ class NavDPPointGoalClient(Node):
         )
         self.get_logger().info(
             f'C1 safe_mode={self.safe_mode}, clearance_min={self.clearance_min:.3f}, '
-            f'alpha={self.alpha:.2f}, beta={self.beta:.2f}, inflate={self._robot_geom.inflate:.3f}'
+            f'soft_min={self.soft_min:.3f}, alpha={self.alpha:.2f}, beta={self.beta:.2f}, '
+            f'inflate={self._robot_geom.inflate:.3f}'
         )
         self.get_logger().info(
             f'rear_turn_enable={self.rear_turn_enable}, trigger=rel_x<=0, '
             f'w={self.rear_turn_w:.2f}, front_free_min={self.front_free_min:.2f}, '
-            f'survivor_sticky_frames={self.survivor_sticky_frames}'
+            f'survivor_sticky_frames={self.survivor_sticky_frames}, '
+            f'drive_hold_frames={self.drive_hold_frames}'
         )
         self.get_logger().info(
             '等待 RGB-D / odom / camera_info ...（未开始导航前不发布 /cmd_vel，避免抢占键盘）'
@@ -491,6 +498,7 @@ class NavDPPointGoalClient(Node):
                             clearance_horizon=self.clearance_horizon,
                             goal_y=float(rel_goal[1]),
                             front_free_min=self.front_free_min,
+                            soft_min=self.soft_min,
                         )
                         chosen_idx = int(rr.chosen_idx)
                         chosen_clearance = float(rr.debug.get('chosen_clearance', float('nan')))
@@ -500,13 +508,23 @@ class NavDPPointGoalClient(Node):
                         v_scale = float(rr.v_max_scale)
                         want_rotate = bool(rr.debug.get('rotate', False))
                         force_forward = bool(rr.debug.get('force_forward', False))
+                        soft_accept = bool(rr.debug.get('soft_accept', False))
                         front_clearance = float(rr.debug.get('front_clearance', float('nan')))
                         suggest_sign = int(rr.debug.get('rotate_sign', 1))
                         if suggest_sign == 0:
                             suggest_sign = 1
                         self._last_front_clearance = front_clearance
 
-                        # C1 sticky：force_forward 立刻走；连续 N 帧 survivor 才解除；
+                        # 硬 survivor / soft_accept / force_forward 都算可走，打断真堵计数
+                        can_drive = (
+                            (n_survivor > 0 and not want_rotate)
+                            or force_forward
+                            or soft_accept
+                        )
+                        # soft_accept / force_forward 当作 sticky 出口的 force_forward
+                        sticky_force = force_forward or soft_accept
+
+                        # C1 sticky：force_forward/soft_accept 立刻走；连续 N 帧 survivor 才解除；
                         # 全拒则锁同向转。rear_turn 不改写这里的 sign。
                         (
                             self._rotate_sticky,
@@ -518,12 +536,18 @@ class NavDPPointGoalClient(Node):
                             self._survivor_streak,
                             n_survivor,
                             want_rotate,
-                            force_forward,
+                            sticky_force,
                             suggest_sign,
                             self._rotate_sign,
                             min_survivor_frames=self.survivor_sticky_frames,
                         )
-                        if do_rotate:
+                        self._reject_streak, allow_rotate = update_c1_drive_hold(
+                            self._reject_streak,
+                            can_drive,
+                            want_rotate or do_rotate,
+                            min_reject_frames=self.drive_hold_frames,
+                        )
+                        if do_rotate and allow_rotate:
                             w_cmd = float(self.fallback_w) * float(self._rotate_sign)
                             twist = Twist()
                             twist.linear.x = 0.0
@@ -544,24 +568,38 @@ class NavDPPointGoalClient(Node):
                                     f'clearance={chosen_clearance:.3f} '
                                     f'front={front_clearance:.3f} '
                                     f'w={w_cmd:.2f} sign={self._rotate_sign} '
-                                    f'sticky=1 streak={self._survivor_streak}'
+                                    f'sticky=1 streak={self._survivor_streak} '
+                                    f'reject_streak={self._reject_streak}'
                                 )
                             time.sleep(0.05)
                             continue
 
-                        # 稳定可走 / force_forward：跟轨前进，清 rear_turn 覆盖
+                        # sticky 想转但 drive_hold 未满：若本拍无可用轨，续发上一拍，避免抖动
+                        if do_rotate and not allow_rotate and not can_drive:
+                            if now - self._last_safe_log_t >= 1.0:
+                                self._last_safe_log_t = now
+                                self.get_logger().warn(
+                                    f'C1 drive_hold: reject_streak={self._reject_streak}/'
+                                    f'{self.drive_hold_frames} hold last cmd '
+                                    f'n_survivor={n_survivor} clearance={chosen_clearance:.3f}'
+                                )
+                            time.sleep(0.05)
+                            continue
+
+                        # 稳定可走 / force_forward / soft_accept：跟轨前进，清 rear_turn 覆盖
                         self._rear_turn_active = False
                         traj = np.asarray(rr.traj_cam)
                         if traj.ndim == 3:
                             traj = traj[0]
-                        if force_forward and now - self._last_safe_log_t >= 1.0:
+                        if (force_forward or soft_accept) and now - self._last_safe_log_t >= 1.0:
                             self._last_safe_log_t = now
+                            tag = 'soft_accept' if soft_accept else 'force_forward'
                             self.get_logger().warn(
-                                f'C1 force_forward: mode={self.safe_mode} '
+                                f'C1 {tag}: mode={self.safe_mode} '
                                 f'chosen={chosen_idx} critic_argmax={critic_argmax} '
                                 f'n_reject={n_reject} front={front_clearance:.3f} '
                                 f'clearance={chosen_clearance:.3f} '
-                                f'streak={self._survivor_streak}'
+                                f'v_scale={v_scale:.2f} streak={self._survivor_streak}'
                             )
 
                 if traj.shape[0] < 2:
@@ -707,6 +745,7 @@ class NavDPPointGoalClient(Node):
             self._override_cmd = None
         self._rotate_sticky = False
         self._survivor_streak = 0
+        self._reject_streak = 0
         self._last_front_clearance = float('nan')
         self._rear_turn_active = False
         self.cmd_pub.publish(stop)
@@ -824,6 +863,18 @@ def build_arg_parser():
         type=int,
         default=2,
         help='C1 sticky 解除所需连续 survivor 帧数；1=旧行为立刻走',
+    )
+    parser.add_argument(
+        '--soft_min',
+        type=float,
+        default=0.08,
+        help='全硬拒时软接受 clearance 下限(m)；>=soft_min 则降速跟轨而非立刻旋转',
+    )
+    parser.add_argument(
+        '--drive_hold_frames',
+        type=int,
+        default=3,
+        help='前进粘滞：连续真堵帧数达到后才允许重新原地转',
     )
     return parser
 

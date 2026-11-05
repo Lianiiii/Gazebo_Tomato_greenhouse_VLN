@@ -1,4 +1,4 @@
-# 中文说明：C1 sticky / rear_turn 控制状态机纯函数（无 ROS 依赖）。
+# 中文说明：C1 sticky / rear_turn / drive_hold 控制状态机纯函数（无 ROS 依赖）。
 # 供 navdp_pointgoal_client 规划环调用；单测可直接导入验证防抖与门控。
 
 from __future__ import annotations
@@ -59,6 +59,27 @@ def update_c1_sticky(
         return True, sign, streak, True
 
     return sticky, sign, streak, False
+
+
+def update_c1_drive_hold(
+    reject_streak: int,
+    can_drive: bool,
+    want_rotate: bool,
+    min_reject_frames: int = 3,
+) -> Tuple[int, bool]:
+    """前进粘滞：可走时清零；真正全堵需连续 N 帧才允许重新原地转。
+
+    返回 (reject_streak, allow_rotate)。
+    - can_drive（硬 survivor / soft_accept / force_forward）：streak=0，不允许转
+    - 否则若 want_rotate：streak+1；达到 min_reject_frames 才 allow_rotate
+    """
+    if bool(can_drive):
+        return 0, False
+    streak = int(reject_streak)
+    if bool(want_rotate):
+        streak += 1
+        return streak, streak >= int(min_reject_frames)
+    return streak, False
 
 
 def should_block_rear_turn(

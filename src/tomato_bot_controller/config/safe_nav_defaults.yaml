@@ -31,4 +31,6 @@ fallback_v_scale: 0.3
 fallback_clearance_eps: 0.02
 fallback_w: 0.4
 clearance_horizon: 1.5  # clearance 只评估近场，远端不参与 hard reject
-# 客户端粘滞旋转：无 survivor 时锁定同向；有 survivor 立刻解除跟轨（节点内状态，非本 yaml 开关）
+soft_min: 0.08  # 全硬拒时 >=soft_min 软接受降速跟轨，否则原地转
+drive_hold_frames: 3  # 前进粘滞：连续真堵帧数达到后才允许重新原地转
+# 客户端粘滞旋转：无 survivor 时锁定同向；soft_accept/force_forward/硬survivor 解除跟轨

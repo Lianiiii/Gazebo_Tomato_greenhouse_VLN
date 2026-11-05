@@ -307,6 +307,36 @@ def _squeeze_trajs(all_traj: np.ndarray) -> np.ndarray:
     return trajs
 
 
+def _pick_among(
+    idxs: np.ndarray,
+    values: np.ndarray,
+    clearances: np.ndarray,
+    fused_scores: np.ndarray,
+    mode: str,
+    alpha: float,
+    beta: float,
+) -> int:
+    """在候选下标 idxs 上按 mode 选一条，并写回 fused_scores[idxs]。"""
+    idxs = np.asarray(idxs, dtype=np.int64).reshape(-1)
+    if idxs.size < 1:
+        raise ValueError("候选为空")
+    if mode == "critic":
+        local = values[idxs]
+        chosen_idx = int(idxs[int(np.argmax(local))])
+        fused_scores[idxs] = values[idxs]
+    elif mode == "clearance":
+        local = clearances[idxs]
+        chosen_idx = int(idxs[int(np.argmax(local))])
+        fused_scores[idxs] = clearances[idxs]
+    else:  # fused
+        nc = _minmax_norm(values[idxs])
+        ncl = _minmax_norm(clearances[idxs])
+        scores = float(alpha) * nc + float(beta) * ncl
+        fused_scores[idxs] = scores
+        chosen_idx = int(idxs[int(np.argmax(scores))])
+    return chosen_idx
+
+
 def rerank_trajectories(
     all_traj: np.ndarray,
     all_values: np.ndarray,
@@ -327,6 +357,7 @@ def rerank_trajectories(
     clearance_horizon: float = 1.5,
     goal_y: Optional[float] = None,
     front_free_min: float = 0.20,
+    soft_min: float = 0.08,
 ) -> RerankResult:
     """对 16 条候选做 hard reject + soft fuse 重排。
 
@@ -336,8 +367,9 @@ def rerank_trajectories(
     全拒 fallback:
       1) 若前方窄走廊 BEV 已空旷（front_corridor_clearance >= front_free_min），
          强制退出旋转，改跟 critic top-1 前进（短塌缩轨会导致 clearance 永远过不了阈值）。
-      2) 否则原地旋转探路；rotate_sign 由 BEV 空旷度 + goal 侧写入。
-    fallback_clearance_eps / fallback_v_scale 保留兼容。
+      2) 否则若仍有 clearance >= soft_min 的近场轨：软接受降速跟轨（soft_accept）。
+      3) 再否则原地旋转探路；rotate_sign 由 BEV 空旷度 + goal 侧写入。
+    fallback_clearance_eps 保留兼容。
     """
     mode = str(mode).strip().lower()
     if mode not in ("raw", "critic", "clearance", "fused"):
@@ -364,6 +396,7 @@ def rerank_trajectories(
         "n_survivor": 0,
         "front_clearance": 0.0,
         "force_forward": False,
+        "soft_accept": False,
     }
 
     if mode == "raw":
@@ -406,7 +439,7 @@ def rerank_trajectories(
     debug["front_clearance"] = float(front_clear)
 
     if survivors.size == 0:
-        _ = fallback_v_scale, fallback_clearance_eps  # 兼容旧 CLI/单测参数
+        _ = fallback_clearance_eps  # 兼容旧 CLI/单测参数
         # 前方走廊已空：短塌缩轨仍可能全拒，强制跟 critic top-1 前进，退出无限转
         if float(front_clear) >= float(front_free_min):
             chosen_idx = int(np.argmax(values))
@@ -425,7 +458,28 @@ def rerank_trajectories(
                 debug=debug,
             )
 
-        # 前方仍堵：只原地旋转探路
+        # 全硬拒但仍有接近可走轨：软接受降速跟，避免立刻原地转打断 NavDP 绕行
+        soft = np.flatnonzero(clearances >= float(soft_min))
+        if soft.size > 0:
+            chosen_idx = _pick_among(
+                soft, values, clearances, fused_scores, mode, alpha, beta
+            )
+            debug["fallback"] = True
+            debug["rotate"] = False
+            debug["soft_accept"] = True
+            debug["n_soft"] = int(soft.size)
+            debug["chosen_clearance"] = float(clearances[chosen_idx])
+            return RerankResult(
+                traj_cam=np.asarray(trajs[chosen_idx]),
+                chosen_idx=chosen_idx,
+                clearances=clearances,
+                fused_scores=fused_scores,
+                rejected_mask=rejected_mask,
+                v_max_scale=float(max(0.0, min(1.0, fallback_v_scale))),
+                debug=debug,
+            )
+
+        # 前方仍堵且无软接受候选：只原地旋转探路
         chosen_idx = int(np.argmax(clearances))
         rotate_sign = preferred_rotate_sign(bev, goal_y=goal_y)
         fused_scores[chosen_idx] = float(clearances[chosen_idx])
@@ -443,20 +497,9 @@ def rerank_trajectories(
             debug=debug,
         )
 
-    if mode == "critic":
-        local = values[survivors]
-        chosen_idx = int(survivors[int(np.argmax(local))])
-        fused_scores[survivors] = values[survivors]
-    elif mode == "clearance":
-        local = clearances[survivors]
-        chosen_idx = int(survivors[int(np.argmax(local))])
-        fused_scores[survivors] = clearances[survivors]
-    else:  # fused
-        nc = _minmax_norm(values[survivors])
-        ncl = _minmax_norm(clearances[survivors])
-        scores = float(alpha) * nc + float(beta) * ncl
-        fused_scores[survivors] = scores
-        chosen_idx = int(survivors[int(np.argmax(scores))])
+    chosen_idx = _pick_among(
+        survivors, values, clearances, fused_scores, mode, alpha, beta
+    )
 
     debug["chosen_clearance"] = float(clearances[chosen_idx])
     return RerankResult(
