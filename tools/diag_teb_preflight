@@ -1,0 +1,188 @@
+#!/usr/bin/env bash
+# 中文说明：TEB 启动前自检（不依赖 rg）。
+# 用法：./tools/diag_teb_preflight
+# 可选：./tools/diag_teb_preflight --clean   # 清掉残留 TEB/scan/lifecycle
+#
+# 注意：单项失败也会继续，方便一次贴全日志。
+
+set +e
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+WS_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+source /opt/ros/humble/setup.bash
+# shellcheck disable=SC1091
+source "${WS_DIR}/install/setup.bash"
+export RMW_IMPLEMENTATION="${RMW_IMPLEMENTATION:-rmw_fastrtps_cpp}"
+
+CLEAN=0
+if [ "${1:-}" = "--clean" ]; then
+  CLEAN=1
+fi
+
+PYBIN=/usr/bin/python3
+if [ ! -x "$PYBIN" ]; then PYBIN=python3; fi
+
+echo "=== 残留进程 ==="
+pgrep -af 'lifecycle_manager_teb|controller_server|teb_odom_to_tf|depthimage_to_laserscan|keyboard_control|navdp_.*_client' \
+  || echo "(无匹配)"
+
+if [ "$CLEAN" -eq 1 ]; then
+  echo "=== 清理 TEB 残留 ==="
+  for pat in 'lifecycle_manager_teb_local' 'nav2_controller/controller_server' \
+             'teb_odom_to_tf' 'depthimage_to_laserscan_node'; do
+    pids="$(pgrep -f "$pat" || true)"
+    if [ -n "$pids" ]; then
+      echo "kill -9 ($pat): $pids"
+      # shellcheck disable=SC2086
+      kill -9 $pids 2>/dev/null || true
+    fi
+  done
+  sleep 1
+  echo "清理后:"
+  pgrep -af 'lifecycle_manager_teb|controller_server|teb_odom_to_tf|depthimage_to_laserscan' \
+    || echo "(已清空)"
+fi
+
+echo "=== 环境 ==="
+echo "python3=$(command -v python3)  PYBIN=$PYBIN"
+echo "ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-unset}"
+echo "RMW_IMPLEMENTATION=${RMW_IMPLEMENTATION:-unset}"
+echo "gzserver: $(pgrep -c gzserver 2>/dev/null || echo 0) 个"
+
+echo "=== /odom topic ==="
+ros2 topic list 2>/dev/null | grep -i odom || echo "(topic list 无 odom)"
+
+echo "=== /odom info -v ==="
+timeout 5 ros2 topic info /odom -v 2>&1 | head -60 || true
+
+echo "=== /clock info -v ==="
+timeout 5 ros2 topic info /clock -v 2>&1 | head -60 || true
+
+echo "=== 尝试解除 Gazebo 暂停 ==="
+if ros2 service list 2>/dev/null | grep -q '/unpause_physics'; then
+  ros2 service call /unpause_physics std_srvs/srv/Empty {} 2>&1 | head -20 || true
+  sleep 1
+else
+  echo "(无 /unpause_physics；请在 Gazebo 窗口点 Play ▶)"
+fi
+
+echo "=== /clock 收消息（BEST_EFFORT / RELIABLE，各 3s）==="
+"$PYBIN" - <<'PY'
+import sys, time
+import rclpy
+from rosgraph_msgs.msg import Clock
+from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPolicy, qos_profile_sensor_data
+
+def try_sub(label, qos, seconds=3.0):
+    rclpy.init()
+    node = rclpy.create_node('diag_clock_' + label.replace('/', '_'))
+    got = {}
+    def cb(msg):
+        got['sec'] = msg.clock.sec
+    node.create_subscription(Clock, '/clock', cb, qos)
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline and 'sec' not in got:
+        rclpy.spin_once(node, timeout_sec=0.1)
+    node.destroy_node(); rclpy.shutdown()
+    if got:
+        print(f'OK [{label}] /clock sec={got["sec"]}')
+        return True
+    print(f'FAIL [{label}] {seconds:.0f}s 无 /clock')
+    return False
+
+qos_rel = QoSProfile(
+    reliability=ReliabilityPolicy.RELIABLE,
+    history=HistoryPolicy.KEEP_LAST,
+    depth=1,
+    durability=DurabilityPolicy.VOLATILE,
+)
+ok = try_sub('BEST_EFFORT', qos_profile_sensor_data, 3.0)
+if not ok:
+    ok = try_sub('RELIABLE/depth1', qos_rel, 3.0)
+sys.exit(0 if ok else 1)
+PY
+CLOCK_OK=$?
+
+echo "=== /odom 收消息（RELIABLE depth1 / BEST_EFFORT / depth10，各 5s）==="
+"$PYBIN" - <<'PY'
+import sys, time
+import rclpy
+from nav_msgs.msg import Odometry
+from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPolicy, qos_profile_sensor_data
+
+def try_sub(label, qos, seconds=5.0):
+    rclpy.init()
+    node = rclpy.create_node('diag_odom_' + label.replace('/', '_'))
+    got = {}
+    def cb(msg):
+        p = msg.pose.pose.position
+        got['xyz'] = (p.x, p.y, p.z)
+        got['frame'] = (msg.header.frame_id, msg.child_frame_id)
+        got['stamp'] = (msg.header.stamp.sec, msg.header.stamp.nanosec)
+    node.create_subscription(Odometry, '/odom', cb, qos)
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline and 'xyz' not in got:
+        rclpy.spin_once(node, timeout_sec=0.1)
+    node.destroy_node(); rclpy.shutdown()
+    if got:
+        print(f'OK [{label}]', got['frame'], got['xyz'], 'stamp', got['stamp'])
+        return True
+    print(f'FAIL [{label}] {seconds:.0f}s 无消息')
+    return False
+
+qos_rel = QoSProfile(
+    reliability=ReliabilityPolicy.RELIABLE,
+    history=HistoryPolicy.KEEP_LAST,
+    depth=1,
+    durability=DurabilityPolicy.VOLATILE,
+)
+ok = try_sub('RELIABLE/depth1', qos_rel, 5.0)
+if not ok:
+    ok = try_sub('BEST_EFFORT', qos_profile_sensor_data, 5.0)
+if not ok:
+    ok = try_sub('RELIABLE/depth10', 10, 5.0)
+sys.exit(0 if ok else 1)
+PY
+ODOM_OK=$?
+
+echo "=== TF odom→base_link（use_sim_time，最多 ~3s）==="
+"$PYBIN" - <<'PY'
+import sys
+import rclpy
+from rclpy.duration import Duration
+from tf2_ros import Buffer, TransformListener
+rclpy.init()
+node = rclpy.create_node('diag_tf')
+node.set_parameters([rclpy.parameter.Parameter('use_sim_time', rclpy.Parameter.Type.BOOL, True)])
+buf = Buffer(cache_time=Duration(seconds=10.0))
+TransformListener(buf, node)
+ok=False
+last='no tf'
+for _ in range(30):
+    rclpy.spin_once(node, timeout_sec=0.1)
+    try:
+        t = buf.lookup_transform('odom', 'base_link', rclpy.time.Time())
+        print('OK', t.transform.translation)
+        ok=True
+        break
+    except Exception as e:
+        last=str(e)
+node.destroy_node(); rclpy.shutdown()
+if not ok:
+    print('FAIL:', last)
+    sys.exit(1)
+PY
+
+echo "=== 结论 ==="
+if [ "$CLOCK_OK" -ne 0 ] || [ "$ODOM_OK" -ne 0 ]; then
+  echo "仿真对 ROS 侧无数据（/clock 或 /odom 收不到）。"
+  echo "请重启仿真，并清 FastDDS 共享内存："
+  echo "  1) 仿真终端 Ctrl+C 停掉 ./run_tomato_bot_test.sh"
+  echo "  2) pkill -9 -f gzserver; pkill -9 -f gzclient; pkill -9 -f gazebo"
+  echo "  3) rm -f /dev/shm/fastrtps_* /dev/shm/sem.fastrtps_* 2>/dev/null"
+  echo "  4) ./run_tomato_bot_test.sh --scene single"
+  echo "  5) 确认 Gazebo 在 Play，再 ./tools/diag_teb_preflight --clean"
+else
+  echo "preflight 通过，可跑: ./run_teb_local.sh --goal_x ... --goal_y ..."
+fi
+echo "=== 完成 ==="

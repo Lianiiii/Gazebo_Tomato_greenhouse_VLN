@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# 中文说明：编译并校验无地图 TEB baseline（tools 辅助脚本）。
+set -eo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+chmod +x run_teb_local.sh install_baseline_deps.sh rebuild_teb_only.sh
+mkdir -p src/tomato_bot_nav2_baseline/maps
+touch src/tomato_bot_nav2_baseline/maps/.gitkeep
+if [ -n "${CONDA_DEFAULT_ENV:-}" ]; then
+  conda deactivate >/dev/null 2>&1 || true
+  conda deactivate >/dev/null 2>&1 || true
+fi
+# shellcheck disable=SC1091
+source /opt/ros/humble/setup.bash
+rm -rf build/tomato_bot_nav2_baseline install/tomato_bot_nav2_baseline src/tomato_bot_nav2_baseline/*.egg-info 2>/dev/null || true
+colcon build --packages-select tomato_bot_nav2_baseline
+# shellcheck disable=SC1091
+source install/setup.bash
+echo "BASELINE=$(ros2 pkg prefix tomato_bot_nav2_baseline)"
+echo "TEB=$(ros2 pkg prefix teb_local_planner)"
+ros2 run tomato_bot_nav2_baseline teb_local_client -- -h | head -25
+echo "LAUNCH:"
+ls "$(ros2 pkg prefix tomato_bot_nav2_baseline)/share/tomato_bot_nav2_baseline/launch"
+echo "CONFIG:"
+ls "$(ros2 pkg prefix tomato_bot_nav2_baseline)/share/tomato_bot_nav2_baseline/config"
+echo BUILD_VERIFY_OK

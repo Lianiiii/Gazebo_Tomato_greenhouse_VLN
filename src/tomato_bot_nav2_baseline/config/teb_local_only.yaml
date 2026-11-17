@@ -1,0 +1,151 @@
+# 中文说明：无地图 TEB 局部规划参数。
+# 仅 controller_server + rolling local_costmap（odom 系）。
+# 不启用 AMCL / map_server / planner_server / bt_navigator。
+# 观测：/camera/points（完整深度点云→VoxelLayer）；位姿：/odom + TF。
+# 说明：旧版用 depth→/scan 只取深度图中心若干行，相机约 0.7m，
+# short_metal 近地金属经常扫不到；现改为点云并按离地高度过滤。
+
+controller_server:
+  ros__parameters:
+    use_sim_time: True
+    controller_frequency: 10.0
+    min_x_velocity_threshold: 0.001
+    min_y_velocity_threshold: 0.5
+    min_theta_velocity_threshold: 0.001
+    failure_tolerance: 0.3
+    odom_topic: /odom
+    progress_checker_plugin: "progress_checker"
+    goal_checker_plugins: ["general_goal_checker"]
+    controller_plugins: ["FollowPath"]
+
+    progress_checker:
+      plugin: "nav2_controller::SimpleProgressChecker"
+      required_movement_radius: 0.25
+      movement_time_allowance: 20.0
+
+    general_goal_checker:
+      stateful: True
+      plugin: "nav2_controller::SimpleGoalChecker"
+      xy_goal_tolerance: 0.30
+      yaw_goal_tolerance: 0.60
+
+    # TEB = Timed Elastic Band（Rösmann et al.），Nav2 Controller 插件
+    FollowPath:
+      plugin: "teb_local_planner::TebLocalPlannerROS"
+      teb_autosize: 1.0
+      dt_ref: 0.3
+      dt_hysteresis: 0.1
+      max_samples: 500
+      global_plan_overwrite_orientation: True
+      allow_init_with_backwards_motion: False
+      max_global_plan_lookahead_dist: 3.0
+      global_plan_viapoint_sep: 0.5
+      global_plan_prune_distance: 1.0
+      exact_arc_length: False
+      feasibility_check_no_poses: 3
+      publish_feedback: False
+
+      # 差速 TomatoBot
+      max_vel_x: 0.40
+      max_vel_theta: 1.0
+      acc_lim_x: 1.5
+      acc_lim_theta: 2.5
+      min_turning_radius: 0.0
+      wheelbase: 0.0
+      cmd_angle_instead_rotvel: False
+
+      footprint_model:
+        type: "circular"
+        radius: 0.20
+
+      min_obstacle_dist: 0.25
+      inflation_dist: 0.35
+      include_costmap_obstacles: True
+      costmap_obstacles_behind_robot_dist: 1.0
+      obstacle_poses_affected: 15
+      legacy_obstacle_association: False
+      obstacle_association_force_inclusion_factor: 1.5
+      obstacle_association_cutoff_factor: 5.0
+
+      no_inner_iterations: 5
+      no_outer_iterations: 4
+      penalty_epsilon: 0.05
+      weight_max_vel_x: 2.0
+      weight_max_vel_theta: 1.0
+      weight_acc_lim_x: 1.0
+      weight_acc_lim_theta: 1.0
+      weight_kinematics_nh: 1000.0
+      weight_kinematics_forward_drive: 1.0
+      weight_kinematics_turning_radius: 1.0
+      weight_optimaltime: 1.0
+      weight_shortest_path: 0.0
+      weight_obstacle: 50.0
+      weight_inflation: 0.1
+      weight_dynamic_obstacle: 10.0
+      weight_viapoint: 1.0
+      weight_adapt_factor: 2.0
+
+      # 默认关；./run_teb_local.sh --enable_homotopy 可在启动时覆盖为 True
+      enable_homotopy_class_planning: False
+      enable_multithreading: True
+      max_number_classes: 4
+      selection_cost_hysteresis: 1.0
+      selection_obst_cost_scale: 1.0
+      selection_alternative_time_cost: False
+
+      yaw_goal_tolerance: 0.60
+      xy_goal_tolerance: 0.30
+      free_goal_vel: False
+
+local_costmap:
+  local_costmap:
+    ros__parameters:
+      update_frequency: 5.0
+      publish_frequency: 2.0
+      global_frame: odom
+      robot_base_frame: base_link
+      use_sim_time: True
+      rolling_window: true
+      # 4x4 太小：绕 short_metal 时目标会落在窗口外，TEB 直接 not feasible。
+      # 8x8 保证 robot 前方约 4m 的绕行空间都在窗口内。
+      width: 8
+      height: 8
+      resolution: 0.05
+      robot_radius: 0.20
+      # 仿真点云 stamp 偶发略早于 TF cache；略放大容差
+      transform_tolerance: 2.0
+      plugins: ["voxel_layer", "inflation_layer"]
+      inflation_layer:
+        plugin: "nav2_costmap_2d::InflationLayer"
+        cost_scaling_factor: 3.0
+        inflation_radius: 0.40
+      voxel_layer:
+        plugin: "nav2_costmap_2d::VoxelLayer"
+        enabled: True
+        publish_voxel_map: False
+        origin_z: 0.0
+        # VoxelGrid 硬限制最多 16 层；z_voxels>16 会报错并行为异常
+        z_resolution: 0.08
+        z_voxels: 16
+        max_obstacle_height: 1.28
+        mark_threshold: 0
+        # 订阅高度过滤+整幅均匀降采样后的点云（仍在相机光学系，便于 raytrace）
+        observation_sources: points
+        points:
+          topic: /teb/filtered_points
+          sensor_frame: camera_depth_optical_frame
+          data_type: "PointCloud2"
+          clearing: True
+          marking: True
+          # 实测过滤后点云 odom z 最小≈0.183（地面已被过滤节点去掉），
+          # 所以这里 0.10 只是兜底，不会再放进地面点；无需上调。
+          min_obstacle_height: 0.10
+          max_obstacle_height: 1.28
+          raytrace_max_range: 5.0
+          raytrace_min_range: 0.20
+          obstacle_max_range: 4.5
+          obstacle_min_range: 0.20
+          observation_persistence: 0.0
+          expected_update_rate: 0.0
+          inf_is_valid: False
+      always_send_full_costmap: True

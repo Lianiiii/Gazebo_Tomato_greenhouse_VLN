@@ -1,0 +1,184 @@
+#!/usr/bin/env bash
+# 中文说明：诊断 TEB 为何不避障（/camera/points、costmap、TF、cmd_vel）。
+# 用法（仿真 + TEB bringup 已起，或至少仿真已起）：
+#   ./tools/diag_teb_avoidance
+# 把完整输出贴回即可。
+
+set +e
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+WS_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+source /opt/ros/humble/setup.bash
+# shellcheck disable=SC1091
+source "${WS_DIR}/install/setup.bash" 2>/dev/null || true
+export RMW_IMPLEMENTATION="${RMW_IMPLEMENTATION:-rmw_fastrtps_cpp}"
+
+PYBIN=/usr/bin/python3
+if [ ! -x "$PYBIN" ]; then PYBIN=python3; fi
+
+echo "=== processes ==="
+pgrep -af 'gzserver|controller_server|depthimage|teb_odom|lifecycle_manager_teb|keyboard|navdp_|rviz' \
+  || echo "(none)"
+
+echo "=== topics (filter) ==="
+ros2 topic list 2>/dev/null | grep -E 'scan|depth|points|odom|cmd_vel|costmap|tf|clock|camera|teb|local_plan|marker' | sort \
+  || echo "(topic list failed)"
+
+echo "=== /camera/points info ==="
+timeout 5 ros2 topic info /camera/points -v 2>&1 | head -80 || true
+
+echo "=== /camera/points one message summary ==="
+"$PYBIN" - <<'PY'
+import struct, time
+import rclpy
+from sensor_msgs.msg import PointCloud2
+from rclpy.qos import qos_profile_sensor_data, QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPolicy
+
+def try_one(qos, label, seconds=4.0):
+    rclpy.init()
+    node = rclpy.create_node('diag_points_' + label.replace('/', '_'))
+    got = {}
+    def cb(msg: PointCloud2):
+        offs = {f.name: f.offset for f in msg.fields}
+        if not all(k in offs for k in ('x', 'y', 'z')):
+            got['frame'] = msg.header.frame_id
+            got['n'] = msg.width * msg.height
+            got['err'] = 'no xyz fields'
+            return
+        step = max(1, (msg.width * msg.height) // 2000)
+        zs = []
+        n = msg.width * msg.height
+        for i in range(0, n, step):
+            base = i * msg.point_step
+            try:
+                x = struct.unpack_from('<f', msg.data, base + offs['x'])[0]
+                y = struct.unpack_from('<f', msg.data, base + offs['y'])[0]
+                z = struct.unpack_from('<f', msg.data, base + offs['z'])[0]
+            except Exception:
+                continue
+            if x != x or y != y or z != z:
+                continue
+            zs.append(z)
+        got['frame'] = msg.header.frame_id
+        got['n'] = n
+        got['sampled'] = len(zs)
+        if zs:
+            got['z_min'] = min(zs)
+            got['z_max'] = max(zs)
+        got['stamp'] = (msg.header.stamp.sec, msg.header.stamp.nanosec)
+    node.create_subscription(PointCloud2, '/camera/points', cb, qos)
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < seconds and not got:
+        rclpy.spin_once(node, timeout_sec=0.1)
+    node.destroy_node(); rclpy.shutdown()
+    if got:
+        print(f'OK [{label}]', got)
+        return True
+    print(f'FAIL [{label}] no /camera/points in {seconds:.0f}s')
+    return False
+
+qos_rel = QoSProfile(
+    reliability=ReliabilityPolicy.RELIABLE,
+    history=HistoryPolicy.KEEP_LAST,
+    depth=5,
+    durability=DurabilityPolicy.VOLATILE,
+)
+ok = try_one(qos_profile_sensor_data, 'BEST_EFFORT')
+if not ok:
+    ok = try_one(qos_rel, 'RELIABLE')
+PY
+
+echo "=== /scan info (optional viz only) ==="
+timeout 5 ros2 topic info /scan -v 2>&1 | head -40 || true
+
+echo "=== depth topics ==="
+timeout 5 ros2 topic info /camera/depth/image_raw -v 2>&1 | head -40 || true
+timeout 5 ros2 topic info /camera/depth/camera_info -v 2>&1 | head -40 || true
+
+echo "=== costmap topics ==="
+ros2 topic list 2>/dev/null | grep -i costmap || echo "(no costmap topic)"
+for t in /local_costmap/costmap /controller_server/local_costmap/costmap; do
+  echo "--- echo $t summary ---"
+  "$PYBIN" - <<PY
+import time
+import rclpy
+from nav_msgs.msg import OccupancyGrid
+from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPolicy
+
+topic = "$t"
+rclpy.init()
+node = rclpy.create_node('diag_costmap')
+got = {}
+def cb(msg: OccupancyGrid):
+    data = list(msg.data)
+    nz = sum(1 for v in data if v > 0)
+    lethal = sum(1 for v in data if v >= 99)
+    unk = sum(1 for v in data if v < 0)
+    got['frame'] = msg.header.frame_id
+    got['wh'] = (msg.info.width, msg.info.height, msg.info.resolution)
+    got['nz'] = nz
+    got['lethal'] = lethal
+    got['unk'] = unk
+    got['origin'] = (msg.info.origin.position.x, msg.info.origin.position.y)
+qos = QoSProfile(
+    reliability=ReliabilityPolicy.RELIABLE,
+    history=HistoryPolicy.KEEP_LAST,
+    depth=1,
+    durability=DurabilityPolicy.TRANSIENT_LOCAL,
+)
+node.create_subscription(OccupancyGrid, topic, cb, qos)
+t0 = time.monotonic()
+while time.monotonic() - t0 < 4.0 and not got:
+    rclpy.spin_once(node, timeout_sec=0.1)
+node.destroy_node(); rclpy.shutdown()
+print(got if got else f'NO_MSG on {topic}')
+PY
+done
+
+echo "=== TF odom/base_link/camera_* ==="
+"$PYBIN" - <<'PY'
+import rclpy
+from rclpy.duration import Duration
+from tf2_ros import Buffer, TransformListener
+rclpy.init()
+node = rclpy.create_node('diag_tf_avoid')
+node.set_parameters([rclpy.parameter.Parameter('use_sim_time', rclpy.Parameter.Type.BOOL, True)])
+buf = Buffer(cache_time=Duration(seconds=10.0))
+TransformListener(buf, node)
+pairs = [
+    ('odom','base_link'),
+    ('base_link','camera_link'),
+    ('odom','camera_link'),
+    ('camera_link','camera_depth_optical_frame'),
+    ('odom','camera_depth_optical_frame'),
+]
+for _ in range(30):
+    rclpy.spin_once(node, timeout_sec=0.1)
+for a,b in pairs:
+    try:
+        t = buf.lookup_transform(a, b, rclpy.time.Time())
+        tr = t.transform.translation
+        print(f'OK {a}->{b}: ({tr.x:.3f},{tr.y:.3f},{tr.z:.3f})')
+    except Exception as e:
+        print(f'FAIL {a}->{b}: {e}')
+node.destroy_node(); rclpy.shutdown()
+PY
+
+echo "=== controller / observation params (if up) ==="
+ros2 param get /controller_server FollowPath.plugin 2>/dev/null || echo "(no controller_server FollowPath.plugin)"
+ros2 param get /local_costmap/local_costmap plugins 2>/dev/null || true
+ros2 param get /local_costmap/local_costmap voxel_layer.observation_sources 2>/dev/null || true
+ros2 param get /local_costmap/local_costmap voxel_layer.points.topic 2>/dev/null || true
+ros2 param get /local_costmap/local_costmap voxel_layer.points.min_obstacle_height 2>/dev/null || true
+ros2 param get /local_costmap/local_costmap voxel_layer.points.max_obstacle_height 2>/dev/null || true
+ros2 lifecycle get /controller_server 2>/dev/null || true
+
+echo "=== /cmd_vel brief ==="
+timeout 3 ros2 topic echo /cmd_vel --once 2>&1 | head -30 || true
+
+echo "=== done ==="
+echo "判读提示："
+echo "  1) /camera/points 无消息 → 深度点云断了，VoxelLayer 看不到障碍"
+echo "  2) costmap nz==0 → 障碍没进代价地图（QoS/TF/topic 名/高度过滤过严）"
+echo "  3) TF FAIL odom↔camera_depth_optical_frame → 点云无法投到 odom"
+echo "  4) points/costmap 正常但直冲 → TEB 参数/参考直线刷新过猛"

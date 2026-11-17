@@ -1,0 +1,22 @@
+# 中文说明：深度图转 LaserScan，供无地图 TEB local costmap 使用。
+# ROS 接口：
+#   订阅 /camera/depth/image_raw (sensor_msgs/Image)
+#   订阅 /camera/depth/camera_info (sensor_msgs/CameraInfo)
+#   发布 /scan (sensor_msgs/LaserScan)
+# 不修改机器人 URDF。
+# 注意：LaserScan 假定水平面 XY（X 前、Y 左）；光学系 Z 朝前不可用，
+# 必须用与车体平行的 camera_link。
+# 禁止使用 camera_depth_frame：URDF 中不存在该帧，会导致 costmap 丢弃 /scan。
+
+depthimage_to_laserscan:
+  ros__parameters:
+    scan_time: 0.066
+    range_min: 0.30
+    range_max: 6.0
+    # 取深度图中部若干行，兼顾大棚低矮金属与植株
+    scan_height: 10
+    output_frame: "camera_link"
+
+/**:
+  ros__parameters:
+    output_frame: "camera_link"

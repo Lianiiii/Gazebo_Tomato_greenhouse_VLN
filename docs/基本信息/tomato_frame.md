@@ -48,5 +48,14 @@
 - 前置与 `/cmd_vel` 约定同 PointGoal / ImageGoal
 - 启动命令：`./run_navdp_mixgoal_client.sh --goal_x 4.0 --goal_y 1.5 --goal_image docs/imgs/goal1.png --port 8888 --speed 0.4`
 
+## TEB baseline（与 NavDP 隔离，无地图局部规划）
+- 独立包：`src/tomato_bot_nav2_baseline`（不改场景、不改 NavDP）
+- 无 SLAM / AMCL / 全局规划：depth→`/scan` 滚窗局部代价地图 + odom 直线参考路径 + TEB（`teb_local_planner` Nav2 插件）
+- 导航：`./run_teb_local.sh --goal_x <x> --goal_y <y>`（目标坐标与 NavDP 相同，`/odom` 系）
+- 详细说明见包内 [README](../../src/tomato_bot_nav2_baseline/README.md)
+- 与 NavDP / 键盘互斥（都发布 `/cmd_vel`）
+- 旧「SLAM→AMCL→NavFn→TEB/DWA」全栈已废弃
+- homotopy 按你的要求做成了启动开关，默认关：./run_teb_local.sh --goal_x 2.86 --goal_y 5.8 --enable_homotopy（打开时顺带把 weight_viapoint 降到 0.2）。
+
 ## 限制
 - 不允许改navdp的server端的代码

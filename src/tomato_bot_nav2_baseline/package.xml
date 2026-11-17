@@ -1,0 +1,39 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<!--
+  中文说明：TomatoBot 大棚场景下的无地图 TEB 局部规划 baseline。
+  与 tomato_bot_controller 中的 NavDP 客户端隔离；本包只提供
+  深度转激光、controller_server(TEB)、直线 FollowPath 客户端。
+  不修改场景与 NavDP。不依赖 SLAM / AMCL / 全局规划。
+-->
+<package format="3">
+  <name>tomato_bot_nav2_baseline</name>
+  <version>0.2.0</version>
+  <description>Map-free TEB local planner baseline for TomatoBot greenhouse</description>
+  <maintainer email="1154694565@qq.com">ylubt2204</maintainer>
+  <license>Apache-2.0</license>
+
+  <depend>rclpy</depend>
+  <depend>geometry_msgs</depend>
+  <depend>nav_msgs</depend>
+  <depend>nav2_msgs</depend>
+  <depend>std_msgs</depend>
+  <depend>sensor_msgs</depend>
+  <depend>tf2_ros</depend>
+  <depend>launch</depend>
+  <depend>launch_ros</depend>
+  <depend>nav2_controller</depend>
+  <depend>nav2_costmap_2d</depend>
+  <depend>nav2_lifecycle_manager</depend>
+  <depend>depthimage_to_laserscan</depend>
+  <!-- TEB 插件：apt 或源码编译到工作空间后可用 -->
+
+  <test_depend>ament_copyright</test_depend>
+  <test_depend>ament_flake8</test_depend>
+  <test_depend>ament_pep257</test_depend>
+  <test_depend>python3-pytest</test_depend>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>
