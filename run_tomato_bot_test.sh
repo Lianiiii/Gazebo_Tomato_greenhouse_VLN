@@ -92,10 +92,10 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-SPAWN_X="2.0"
-SPAWN_Y="1.5"
-SPAWN_Z="0.25"
-SPAWN_YAW="0.0"
+SPAWN_X="-1.319580"
+SPAWN_Y="6.130444"
+SPAWN_Z="0.159948"
+SPAWN_YAW="-0.038137"
 
 parse_maize_spawn_pose() {
   # 只解析 maize 生成的 robot_spawner.launch.py 中的位姿，不执行该 spawner

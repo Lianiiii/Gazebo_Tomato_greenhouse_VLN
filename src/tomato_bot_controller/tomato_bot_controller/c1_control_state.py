@@ -8,13 +8,17 @@ from typing import Optional, Tuple, Union
 
 
 def is_rear_goal(rel_goal, bearing_thr=None) -> bool:
-    """真身后目标：仅 rel_x<=0。
+    """真身后目标：|方位角| 落在 (bearing_thr, 180°]，默认 >100°。
 
-    bearing_thr 保留兼容旧调用，不再参与判定——躲障侧向转时 |bearing|
-    常 >70° 但 x>0，若用 bearing 会误抢 C1 探路旋转。
+    旧判据只看 rel_x<=0，会把「目标在正侧方稍偏后」也当成身后：
+    实测 rel_goal=(-0.23, 3.06)（方位 +94°，目标其实在左侧）被误判成身后，
+    触发 rear_turn 抢方向盘原地右转，正是“前面明明很宽却不敢走”的成因之一。
+    正侧方（±90° 附近）也确实需要转向，但那属于 C1/NavDP 的绕行职责，
+    交给它们按 BEV 空旷度决定转向方向，而不是无条件 U-turn。
     """
-    _ = bearing_thr
-    return float(rel_goal[0]) <= 0.0
+    thr = 100.0 if bearing_thr is None else float(bearing_thr)
+    bearing_deg = math.degrees(math.atan2(float(rel_goal[1]), float(rel_goal[0])))
+    return abs(bearing_deg) >= thr
 
 
 def update_c1_sticky(
@@ -46,7 +50,10 @@ def update_c1_sticky(
         streak += 1
         if streak >= int(min_survivor_frames):
             return False, sign, streak, False
-        # 防抖窗口内：若已在 sticky，继续同向转，忽略单帧假 survivor
+        # 防抖窗口内：若已在 sticky，继续同向转，忽略单帧假 survivor。
+        # 但窗口只应防“旋转中扫过障碍的假 survivor”，不能拖成不敢走：
+        # 因此仅在确实还在转（sticky）时才多转这一帧，且把默认窗口降到 1 帧
+        # 由客户端显式传参控制（用户要求“有安全轨迹就走”）。
         if sticky:
             return True, sign, streak, True
         return False, sign, streak, False

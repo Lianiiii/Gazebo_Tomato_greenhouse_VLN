@@ -12,12 +12,15 @@ from tomato_bot_controller.c1_control_state import (
 )
 
 
-def test_is_rear_goal_only_negative_x():
-    assert is_rear_goal(np.array([-0.1, 1.0]))
-    assert is_rear_goal(np.array([0.0, 2.0]))
-    # 侧向大偏角但 x>0：不再当作身后（旧 bearing 阈值会误触发）
-    assert not is_rear_goal(np.array([0.29, 13.87]), bearing_thr=1.2)
-    assert not is_rear_goal(np.array([1.0, 0.0]))
+def test_is_rear_goal_requires_rear_bearing():
+    # 正后方（方位角 >=100°）才算身后
+    assert is_rear_goal(np.array([-1.0, 0.1]))
+    assert is_rear_goal(np.array([-1.0, -0.5]))
+    # 正侧方（±90° 附近）不触发 U-turn：交给 C1/NavDP 按 BEV 空旷度绕行
+    assert not is_rear_goal(np.array([-0.1, 1.0]))
+    assert not is_rear_goal(np.array([-0.23, 3.06]))
+    assert not is_rear_goal(np.array([0.0, -2.0]))
+    assert not is_rear_goal(np.array([-0.23, 3.06]))
 
 
 def test_should_block_rear_turn_by_sticky_or_front():

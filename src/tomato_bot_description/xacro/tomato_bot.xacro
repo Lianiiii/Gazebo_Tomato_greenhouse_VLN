@@ -1,7 +1,7 @@
 <?xml version="1.0"?>
 <!--
   中文说明：TomatoBot 差速轮机器人描述（Gazebo Classic）。
-  含车身、驱动轮、前向脚轮、0.7m 高 RGB-D 相机。
+  含车身、驱动轮、前向脚轮、0.40m 高 RGB-D 相机。
   ROS 接口：
     - /cmd_vel (geometry_msgs/Twist) 差速控制
     - /odom + TF odom->base_link
@@ -28,9 +28,17 @@
   <xacro:property name="wheel_separation" value="$(arg wheel_separation)"/>
   <xacro:property name="wheel_mass" value="0.8"/>
   <xacro:property name="caster_radius" value="0.03"/>
-  <xacro:property name="mast_height" value="0.52"/>
+  <!-- 相机支撑柱：顶面正好托住 0.40m 高的相机（0.18 底座 + 0.22 柱 = 0.40） -->
+  <xacro:property name="mast_height" value="0.22"/>
   <xacro:property name="mast_radius" value="0.02"/>
-  <xacro:property name="camera_height" value="0.70"/>
+  <!-- 相机离地高度：0.70 → 0.40（2026-12-09 调低）
+       两个理由：
+       1) NavDP 的 Dingo 训练配置 DINGO_CAMERA_TRANS=[0,0,0.3]（相对 base_link），
+          加上 base 离地 ~0.1m，策略训练时相机离地约 0.40m；仿真用 0.70m 一直偏离训练分布。
+       2) 0.70m 时垂直半视场 32°，metal 横梁(顶 0.356m) 0.55m 内、苗床(顶 0.50m)
+          0.32m 内完全掉出画面，车头却只有 0.16m，拐弯必撞看不见的低矮障碍。
+          0.40m 时镜头低于苗床/花盆顶面，二者全程可见；metal 盲区缩到 0.07m。 -->
+  <xacro:property name="camera_height" value="0.40"/>
   <xacro:property name="camera_size" value="0.08"/>
 
   <!-- base_link 原点在地面上方 wheel_radius 处 -->
@@ -205,7 +213,7 @@
     <origin xyz="0.05 0 ${base_z}" rpy="0 0 0"/>
   </joint>
 
-  <!-- RGB-D 相机（约 0.7m） -->
+  <!-- RGB-D 相机（约 0.40m） -->
   <link name="camera_link">
     <visual>
       <geometry>

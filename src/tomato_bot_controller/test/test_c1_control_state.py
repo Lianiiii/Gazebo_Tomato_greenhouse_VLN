@@ -48,8 +48,14 @@ def test_update_c1_sticky_force_forward_clears():
     assert sign == 1  # force_forward 不改写已有 sign
 
 
-def test_is_rear_goal_only_rel_x():
-    assert is_rear_goal([ -0.1, 1.0]) is True
+def test_is_rear_goal_requires_rear_bearing():
+    # 真身后：方位角 |atan2(y,x)| >= 100°
+    assert is_rear_goal([-0.5, 0.1]) is True     # bearing≈169°
+    assert is_rear_goal([-0.3, -0.1]) is True    # bearing≈-162°
+    # 侧方稍偏后不算身后（旧判据只看 rel_x<=0，会误触发 rear_turn）
+    assert is_rear_goal([-0.1, 1.0]) is False    # bearing≈96°
+    assert is_rear_goal([-0.23, 3.06]) is False  # bearing≈94°（实测误判点）
+    # 正前方永远不是身后
     assert is_rear_goal([0.2, 2.0]) is False
 
 

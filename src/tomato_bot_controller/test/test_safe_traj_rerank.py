@@ -123,6 +123,35 @@ def test_batch_clearances_shape():
     assert cs[0] < cs[1]
 
 
+def test_clearance_samples_body_corners_not_only_wheeltracks():
+    """车体中部压在障碍边角上时，只采左右轮迹会漏判，必须采车身四角。
+
+    构造：障碍只在 y≈0（车体中线上）存在、位于 x≈1.0，宽 0.1；
+    轮迹在 y=±0.11 擦不到它，车身外侧 y=±0.09 也擦不到，
+    但车体横向半宽 0.09 的采样点与障碍边缘相切时距离应显著小于「纯轮迹」。
+    更直接的判据：沿中线直行的轨迹必须被判为有障碍（clearance 明显小），
+    而不是像旧实现那样因为只采两条轮迹线而报出很大的空旷值。
+    """
+    K = _intrinsic()
+    # 在 y∈[-0.03,0.03]、x≈1.0 处放一条窄障碍（车正中）
+    depth = np.zeros((480, 640), dtype=np.float32)
+    z = np.full((480, 640), 4.0, dtype=np.float32)
+    fx, fy, cx, cy = K[0, 0], K[1, 1], K[0, 2], K[1, 2]
+    for u in range(300, 341):
+        for v in range(236, 244):
+            # 反投影后约 x=1.0、y≈0、离地 0.3m
+            z[v, u] = 1.0
+    depth = np.where(z < 3.0, z, 0.0).astype(np.float32)
+    bev = depth_to_bev_cost(depth, K, z_min=0.05, z_max=0.60, res=0.05,
+                            x_max=4.0, y_half=2.0, cam_height=0.40)
+
+    geom = RobotGeom(inflate=0.05, wheel_separation=0.22, base_x=0.32, base_y=0.18)
+    traj = np.stack([np.linspace(0.2, 1.6, 20), np.zeros(20)], axis=1)
+    c = trajectory_clearance(traj, bev, geom, x_horizon=1.5)
+    # 中线正前方 1m 处有障碍：车体中心采样必然命中，clearance 必须贴近 0
+    assert c < 0.10, f"expected body-center sample to catch obstacle, got {c}"
+
+
 def test_single_frame_timing_budget():
     K = _intrinsic()
     depth = _right_pillar_depth(K)
@@ -147,7 +176,7 @@ def test_robot_geom_defaults_match_yaml_live():
     assert g.base_x == pytest.approx(0.32)
     assert g.base_y == pytest.approx(0.18)
     assert g.wheel_separation == pytest.approx(0.22)
-    assert g.camera_offset_xyz == (0.12, 0.0, 0.64)
+    assert g.camera_offset_xyz == (0.12, 0.0, 0.34)
     assert g.inflate == pytest.approx(0.05)
 
 
@@ -235,8 +264,9 @@ def test_rerank_all_reject_fallback_and_rotate():
     assert int(rr.debug.get("n_survivor", -1)) == 0
     assert rr.chosen_idx == int(np.argmax(rr.clearances))
     assert rr.v_max_scale == pytest.approx(0.0)
-    # 右侧柱 → 左侧更空旷 → +1（左转）
-    assert int(rr.debug.get("rotate_sign", 0)) == 1
+    # 有明确 NavDP 转向意图时优先跟它；两轨一左一右时取 critic 最高那条的偏转侧。
+    # 该用例 values[0]=0.9 对应 y=-0.28（右侧），故 rotate_sign=-1。
+    assert int(rr.debug.get("rotate_sign", 0)) == -1
 
     # goal_y 在左右空旷接近时偏向目标侧
     rr_goal = rerank_trajectories(
@@ -411,3 +441,150 @@ def test_still_rotate_when_below_soft_min():
     assert not bool(rr.debug.get("soft_accept"))
     assert not bool(rr.debug.get("force_forward"))
     assert rr.v_max_scale == pytest.approx(0.0)
+
+
+def test_ground_band_catches_low_obstacle_via_cam_height():
+    """地面以上高度带 + cam_height：能检出相机下方 0.1~0.3m 的低矮障碍。
+
+    旧语义把地面高度直接当相机系 Z_up（相机 0.70m 高）会把这些点全滤掉。
+    """
+    K = _intrinsic()
+    h, w = 480, 640
+    depth = np.zeros((h, w), dtype=np.float32)
+    # 一个离地 0.20m、位于前方 2.0m 的低矮横条（相机系 Z_up = 0.20 - 0.70 = -0.50）
+    # 放在 2m 是为了让它投影落在图像内（fx=500 时 1m 处会超出下边缘）。
+    xs = np.arange(-0.8, 0.8 + 1e-6, 0.02)
+    pts = [(2.0, float(y), 0.20 - 0.70) for y in xs]
+    _paint_bev_points(depth, K, pts)
+    assert depth.max() > 0
+
+    # 旧语义（相机系 z_up[0.05,1.2]）看不到该横条
+    bev_old = depth_to_bev_cost(depth, K, 0.05, 1.2)
+    # 正确语义：地面高度 [0.05, 0.60]，cam_height=0.70
+    bev_new = depth_to_bev_cost(depth, K, 0.05, 0.60, cam_height=0.70)
+    assert bev_old.occ.sum() == 0
+    assert bev_new.occ.sum() > 0
+
+
+def test_cam_height_zero_keeps_legacy_semantics():
+    """cam_height=0 时与旧的相机系高度带完全等价（向后兼容合成单测）。"""
+    K = _intrinsic()
+    depth = _front_wall_depth(K, wall_x=1.0, z_up=0.4)
+    a = depth_to_bev_cost(depth, K, 0.05, 0.60, cam_height=0.0)
+    b = depth_to_bev_cost(depth, K, 0.05, 0.60)
+    assert a.occ.shape == b.occ.shape
+    assert int(a.occ.sum()) == int(b.occ.sum())
+
+
+def _low_rail_depth(intrinsic, x0=1.0, x1=3.0, y=-1.2, z_ground=0.20, cam_h=0.70, step=0.03):
+    """在离地 z_ground 处、左侧 y 画一条横梁（相机系 Z_up=z_ground-cam_h）。"""
+    depth = np.zeros((480, 640), dtype=np.float32)
+    pts = []
+    for x in np.arange(x0, x1 + 1e-6, step):
+        for dy in (0.0, 0.05, 0.10):
+            pts.append((float(x), float(y + dy), float(z_ground - cam_h)))
+    _paint_bev_points(depth, intrinsic, pts)
+    return depth
+
+
+def test_navdp_traj_rotate_sign_follows_traj_side():
+    """旋转方向跟 NavDP 最优候选的偏转侧：偏左→+1，偏右→-1，直行→0。"""
+    from tomato_bot_controller.safe_traj_rerank import navdp_traj_rotate_sign
+    xs = np.linspace(0.1, 1.5, 10)
+    left = np.stack([xs, xs * 0.6], axis=1)      # y>0 左偏
+    right = np.stack([xs, -xs * 0.6], axis=1)    # y<0 右偏
+    straight = np.stack([xs, np.zeros_like(xs)], axis=1)
+    trajs = np.stack([left, right, straight], axis=0)
+    vals = np.array([0.9, 0.1, 0.2])
+    assert navdp_traj_rotate_sign(trajs, vals) == 1
+    vals2 = np.array([0.1, 0.9, 0.2])
+    assert navdp_traj_rotate_sign(trajs, vals2) == -1
+    vals3 = np.array([0.1, 0.1, 0.9])
+    assert navdp_traj_rotate_sign(trajs, vals3) == 0
+    # 全部塌缩（零长）→ 0
+    zero = np.zeros((1, 10, 2))
+    assert navdp_traj_rotate_sign(zero, np.array([1.0])) == 0
+
+
+def test_rerank_rotate_prefers_navdp_sign():
+    """全拒旋转时 rotate_sign 应等于 NavDP 偏转侧，而非盲按左右空旷。"""
+    K = _intrinsic()
+    depth = _right_pillar_depth(K)  # 右侧有柱
+    xs = np.linspace(0.15, 1.4, 10)
+    # 两条塌缩前都朝左偏 -> NavDP 想左转（+1），即便右侧反而更空
+    t_left = np.stack([xs, xs * 0.7], axis=1)
+    t_left2 = np.stack([xs, xs * 0.5], axis=1)
+    trajs = np.stack([t_left, t_left2], axis=0)
+    values = np.array([0.9, 0.8])
+    geom = RobotGeom(inflate=0.05, wheel_separation=0.22)
+    rr = rerank_trajectories(
+        trajs, values, depth, K, geom, mode="fused",
+        clearance_min=10.0, soft_min=10.0, front_free_min=10.0,
+    )
+    assert bool(rr.debug.get("rotate"))
+    assert int(rr.debug.get("nav_rotate_sign", 0)) == 1
+    assert int(rr.debug.get("rotate_sign", 0)) == 1
+
+
+def test_memory_blocks_forward_but_never_forces_rotate():
+    """记忆只在“本来可走”时补盲区；当前帧全拒时记忆不得把结果变成全拒（防死锁）。"""
+    from tomato_bot_controller.local_obstacle_memory import LocalObstacleMemory
+    K = _intrinsic()
+    empty = np.zeros((480, 640), dtype=np.float32)
+    xs = np.linspace(0.15, 1.4, 10)
+    trajs = np.stack([np.stack([xs, np.full_like(xs, 0.0)], axis=1) for _ in range(2)], axis=0)
+    values = np.array([0.9, 0.1])
+    geom = RobotGeom(inflate=0.05, wheel_separation=0.22)
+
+    mem = LocalObstacleMemory(ttl=4.0)
+    pose = (0.0, 0.0, 0.0)
+    # 记忆里放一个正前方 0.5m 的障碍（脚下盲区）
+    mem.add_robot_point(0.5, 0.0, pose, 0.0)
+    extra = mem.memory_occ(pose, 0.05, 4.0, 2.0)
+
+    # 当前帧可走 + 记忆挡路 → 应被记忆拒掉，不选前方轨
+    rr = rerank_trajectories(
+        trajs, values, empty, K, geom, mode="fused",
+        clearance_min=0.16, soft_min=0.08, front_free_min=10.0,
+        memory_occ=extra,
+    )
+    assert int(rr.debug.get("n_survivor", -1)) == 0
+
+    # 当前帧本身就全拒（clearance_min 抬高）时，即便有记忆也只能走旋转/软接受，
+    # 绝不能因为记忆而“额外”变成纯旋转死锁以外的状态；这里验证 rotate 分支不依赖记忆。
+    rr2 = rerank_trajectories(
+        trajs, values, empty, K, geom, mode="fused",
+        clearance_min=10.0, soft_min=10.0, front_free_min=10.0,
+        memory_occ=extra,
+    )
+    assert bool(rr2.debug.get("rotate"))
+
+
+def test_memory_prunes_by_distance_not_time():
+    """裁剪必须按“离车远近”，不能按时间：否则会把侧后方即将进盲区的障碍挤掉。"""
+    from tomato_bot_controller.local_obstacle_memory import LocalObstacleMemory
+    mem = LocalObstacleMemory(ttl=1000.0, max_points=10)
+    pose = (0.0, 0.0, 0.0)
+    # 侧后方近处障碍（时间早，但很近）——这是必须保住的关键点
+    mem.add_robot_point(0.2, 0.3, pose, 199.0)
+    # 远处一堆很新的点（模拟机器人前进时不断登记的新障碍）
+    for i in range(30):
+        mem.add_robot_point(3.5, -1.5 + 0.02 * i, pose, 100.0 + i)
+    # 直接调用内部裁剪（observe 内部的同款逻辑）
+    mem._prune_points(pose, 200.0, 4.0, 2.0)
+    kept = [p for p in mem._pts.values()]
+    assert len(kept) <= 10
+    # 近处那个点必须还在
+    assert any(abs(x - 0.2) < 0.01 and abs(y - 0.3) < 0.01 for x, y, _ in kept)
+
+
+def test_mpc_backward_trajectory_yields_zero_velocity():
+    """回归：轨迹在车正后方时 MPC 必然 v=0 w=0（差速车不能倒退）——
+    这正是客户端需要“原地转向”兜底的原因。"""
+    from tomato_bot_controller.mpc_controller import MPC_Controller
+    import numpy as np
+    behind = np.array([[-x, 0.0] for x in np.arange(0.05, 2.0, 0.08)])
+    mpc = MPC_Controller(behind, desired_v=0.12, v_max=0.12, w_max=0.4)
+    u, _ = mpc.solve(np.array([0.0, 0.0, 0.0]))
+    assert abs(float(u[1, 0])) < 1e-6
+    assert abs(float(u[1, 1])) < 1e-6

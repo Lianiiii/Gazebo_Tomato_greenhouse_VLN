@@ -20,7 +20,7 @@ class RobotGeom:
     base_x: float = 0.32
     base_y: float = 0.18
     wheel_separation: float = 0.22
-    camera_offset_xyz: Tuple[float, float, float] = (0.12, 0.0, 0.64)
+    camera_offset_xyz: Tuple[float, float, float] = (0.12, 0.0, 0.34)
     inflate: float = 0.05
 
     @classmethod

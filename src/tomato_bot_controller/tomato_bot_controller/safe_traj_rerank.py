@@ -7,13 +7,27 @@
 #   BEV / 轨迹水平系：X = z_cam（前），Y = -x_cam（左为正），高度 Z_up = -y_cam
 #   与 navdp_pointgoal_client.transform_traj_camera_to_world 的 p[0],p[1] 一致
 #
+# 高度带语义（重要）：
+#   z_min / z_max 是「地面以上高度」（米），不是相机系 Z_up。
+#   相机光心离地 cam_height（默认 0.70m），因此内部换算：
+#       Z_up ∈ [z_min - cam_height, z_max - cam_height]
+#   若误把地面高度直接当 Z_up（旧实现），会漏掉脚下 0.75m 以下的 soilbed /
+#   metal 横梁等真实障碍，把撞障轨迹判成“安全”。
+#
 # 栅格约定：
 #   行 → X∈[0, x_max]，行 0 近端；列 → Y∈[-y_half, y_half]，列中心为 Y=0
+#
+# 近场盲区（重要）：
+#   相机离地 0.70m、垂直半视场 ~32°，离地 0.26m 的 metal 横梁在 0.71m 内
+#   就掉出画面下沿；车头仅 0.16m。因此纯单帧深度永远看不到“脚下 0.2~0.7m”
+#   的障碍——需要把历史帧按里程计投影进当前 BEV（见 projector）。
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional, Tuple
+
+import math
 
 import cv2
 import numpy as np
@@ -53,14 +67,17 @@ def depth_to_bev_cost(
     depth_m: np.ndarray,
     intrinsic: np.ndarray,
     z_min: float = 0.05,
-    z_max: float = 1.2,
+    z_max: float = 0.60,
     res: float = 0.05,
     x_max: float = 4.0,
     y_half: float = 2.0,
+    cam_height: float = 0.0,
 ) -> BevCost:
     """raw depth（米）→ 固定窗口 BEV 占用 + 距离变换。
 
     depth==0 / 非有限值视为无效，不当作障碍。
+    z_min/z_max 为地面以上高度；cam_height 为相机光心离地高度，
+    相机会把这两项平移到相机系（cam_height=0 等价于旧的相机系语义）。
     """
     depth = np.asarray(depth_m, dtype=np.float32)
     if depth.ndim == 3:
@@ -81,7 +98,9 @@ def depth_to_bev_cost(
     Y = -x_cam[valid]  # left +
     Z_up = -y_cam[valid]
 
-    height_ok = (Z_up >= float(z_min)) & (Z_up <= float(z_max))
+    height_ok = (Z_up >= float(z_min) - float(cam_height)) & (
+        Z_up <= float(z_max) - float(cam_height)
+    )
     X = X[height_ok]
     Y = Y[height_ok]
 
@@ -102,10 +121,39 @@ def depth_to_bev_cost(
         occ[rows, cols] = 1
 
     # OpenCV: 非零=可通行，零=障碍；输出像素距离
+    if not np.any(occ):
+        # 完全没有障碍：distanceTransform 会输出极大值（看到过 1.7e37），
+        # 直接返回一个“足够安全”的有限距离场（窗口对角长度），避免污染打分/阈值比较。
+        far = float(np.hypot(x_max, 2.0 * y_half))
+        return BevCost(
+            occ=occ,
+            dist=np.full(occ.shape, far, dtype=np.float32),
+            res=float(res),
+            x_max=float(x_max),
+            y_half=float(y_half),
+        )
+    return _occ_to_bev(occ, res=res, x_max=x_max, y_half=y_half)
+
+def _occ_to_bev(occ: np.ndarray, res: float, x_max: float, y_half: float) -> BevCost:
+    """占用栅格 → BevCost（含欧氏距离场）。"""
+    occ = (np.asarray(occ) > 0).astype(np.uint8)
     free = np.where(occ > 0, 0, 255).astype(np.uint8)
     dist_px = cv2.distanceTransform(free, cv2.DIST_L2, 3)
     dist_m = dist_px.astype(np.float32) * float(res)
     return BevCost(occ=occ, dist=dist_m, res=float(res), x_max=float(x_max), y_half=float(y_half))
+
+
+def fuse_occ(bev: BevCost, extra_occ: np.ndarray) -> BevCost:
+    """把外部占用（近场障碍记忆）并入 BEV，并重算距离场。"""
+    extra = np.asarray(extra_occ)
+    if extra.shape != bev.occ.shape:
+        return bev
+    return _occ_to_bev(
+        np.maximum(bev.occ, extra.astype(np.uint8)),
+        res=bev.res,
+        x_max=bev.x_max,
+        y_half=bev.y_half,
+    )
 
 
 def _world_to_grid(x: float, y: float, bev: BevCost) -> Optional[Tuple[int, int]]:
@@ -135,18 +183,29 @@ def trajectory_clearance(
     x_min: float = 0.0,
     x_horizon: float = 1.5,
 ) -> float:
-    """对一条相机系折线做左右轮迹 clearance（米）。
+    """对一条相机系折线做车体 footprint clearance（米）。
 
     只评估 x_min ≤ X ≤ x_horizon 的近场段，避免远端弯进障碍把近场可走轨全拒掉。
     返回 max(0, min_over_samples - inflate)。
     航向由相邻点差分；横向单位向量取航向逆时针 90°（左为正，与 +Y 一致）。
+
+    采样点除左右轮迹外，还加上车体前后缘 ±(base_x/2) × 左右半宽：
+    只采两条轮迹线会漏掉「车体中部压在悬空横梁角上」这一类碰擦——
+    实测 metal 横梁离地 0.14~0.36m、恰好落在高度带内，但轨迹从它边角擦过时
+    clearance 仍显示 0.39~0.64（轮迹线没采到），随后车轮骑上横梁侧翻。
     """
     traj = np.asarray(traj_cam, dtype=np.float64)
     if traj.ndim != 2 or traj.shape[0] < 1 or traj.shape[1] < 2:
         return 0.0
 
     half_track = 0.5 * float(geom.wheel_separation)
+    half_len = 0.5 * float(geom.base_x)
+    half_wid = 0.5 * float(geom.base_y)
     inflate = float(geom.inflate)
+    # 横向采样偏置：轮迹 + 车身外侧
+    lat_offsets = (-half_track, half_track, -half_wid, half_wid)
+    # 纵向采样偏置：车体中心、前后缘（按航向方向）
+    lon_offsets = (-half_len, 0.0, half_len)
     x_lo = float(x_min)
     x_hi = float(x_horizon)
     if x_hi < x_lo:
@@ -173,12 +232,25 @@ def trajectory_clearance(
             norm = 1.0
         dx /= norm
         dy /= norm
-        # 左法向（CCW 90°）：(-dy, dx)；左右轮 = p ± n * half_track
+        # 左法向（CCW 90°）：(-dy, dx)
         nx, ny = -dy, dx
-        for sign in (-1.0, 1.0):
-            d = _sample_dist(px + sign * half_track * nx, py + sign * half_track * ny, bev)
-            if d < min_d:
-                min_d = d
+        for lon in lon_offsets:
+            cx = px + lon * dx
+            cy = py + lon * dy
+            for lat in lat_offsets:
+                sx = cx + lat * nx
+                sy = cy + lat * ny
+                # 车体前后缘会让采样点落到 BEV 窗口外（x<0 或超出 x_max）。
+                # _sample_dist 对窗外一律返回 0（保守），会把「车尾在车后」也判成
+                # 紧贴障碍、把整条轨迹压成 clearance=0。这里只采窗口内的点心，
+                # 窗外视为「没有额外信息」而跳过。
+                if sx < 0.0 or sx >= float(bev.x_max):
+                    continue
+                if sy <= -float(bev.y_half) or sy >= float(bev.y_half):
+                    continue
+                d = _sample_dist(sx, sy, bev)
+                if d < min_d:
+                    min_d = d
         sampled = True
 
     if not sampled or not np.isfinite(min_d):
@@ -223,6 +295,35 @@ def _minmax_norm(x: np.ndarray) -> np.ndarray:
     return (x - lo) / (hi - lo)
 
 
+def navdp_traj_rotate_sign(
+    trajs: np.ndarray,
+    values: np.ndarray,
+    min_turn_deg: float = 12.0,
+) -> int:
+    """按 NavDP 候选轨迹的“转向意图”决定原地旋转方向。
+
+    取 critic 最高（且非塌缩）候选，看它相对车头的横向偏转 yaw=atan2(y_end,x_end)：
+    明显偏左则 +1（左转），明显偏右则 -1（右转），无明显偏转返回 0（交回 BEV 判断）。
+    这样原地旋转会朝着 NavDP 想走的一侧转，而不是按左右空旷度来回翻号。
+    """
+    trajs = np.asarray(trajs, dtype=np.float64)
+    values = np.asarray(values, dtype=np.float64).reshape(-1)
+    if trajs.ndim != 3 or trajs.shape[0] < 1 or values.size == 0:
+        return 0
+    spans = np.max(np.linalg.norm(trajs[:, :, :2], axis=2), axis=1)
+    usable = np.flatnonzero(spans > 0.2)
+    if usable.size == 0:
+        return 0
+    best = int(usable[int(np.argmax(values[usable]))])
+    end = trajs[best, -1, :2]
+    if float(np.hypot(end[0], end[1])) < 1e-3:
+        return 0
+    yaw = math.atan2(float(end[1]), float(end[0]))
+    if abs(yaw) < math.radians(min_turn_deg):
+        return 0
+    return 1 if yaw > 0.0 else -1
+
+
 def preferred_rotate_sign(
     bev: BevCost,
     x_near: float = 1.5,
@@ -263,14 +364,22 @@ def preferred_rotate_sign(
 
 def front_corridor_clearance(
     bev: BevCost,
-    x0: float = 0.25,
-    x1: float = 1.5,
-    y_half_corridor: float = 0.35,
+    x0: float = 0.20,
+    x1: float = 0.90,
+    y_half_corridor: float = 0.14,
 ) -> float:
     """前方窄走廊的 BEV 距离场最小值（米）；无有效格子则 0。
 
     用于全拒旋转时判断「是否已经转到可前进朝向」：候选轨迹可能全是短塌缩轨，
     clearance 会一直低于阈值，但车头前方走廊本身已经空了。
+
+    y_half_corridor 默认取「车体半宽 + inflate」= 0.09 + 0.05 ≈ 0.14。
+    旧默认 0.35 比车体(0.18 宽)宽一倍多，加密种植带里几乎每帧都有东西落进
+    这个过宽的窗口，导致 front 恒为 0、force_forward 永不触发（实测 0/110 帧）。
+
+    注意返回的是「窗口内各格到最近障碍的最小距离」，不是「窗口是否被占」。
+    车体半宽 + inflate 已经体现在 y_half_corridor 上，因此判定阈值不宜再取
+    0.20（等于要求两侧各留 0.20m，比车身还宽）；调用方应使用约 0.10。
     """
     if bev.dist.size == 0:
         return 0.0
@@ -344,11 +453,11 @@ def rerank_trajectories(
     intrinsic: np.ndarray,
     robot_geom: RobotGeom,
     mode: str = "fused",
-    clearance_min: float = 0.16,
+    clearance_min: float = 0.10,
     alpha: float = 0.5,
     beta: float = 0.5,
     bev_z_min: float = 0.05,
-    bev_z_max: float = 1.2,
+    bev_z_max: float = 0.60,
     bev_res: float = 0.05,
     bev_x_max: float = 4.0,
     bev_y_half: float = 2.0,
@@ -358,6 +467,9 @@ def rerank_trajectories(
     goal_y: Optional[float] = None,
     front_free_min: float = 0.20,
     soft_min: float = 0.08,
+    cam_height: float = 0.0,
+    memory_occ: Optional[np.ndarray] = None,
+    follow_min_span: float = 1.2,
 ) -> RerankResult:
     """对 16 条候选做 hard reject + soft fuse 重排。
 
@@ -368,7 +480,10 @@ def rerank_trajectories(
       1) 若前方窄走廊 BEV 已空旷（front_corridor_clearance >= front_free_min），
          强制退出旋转，改跟 critic top-1 前进（短塌缩轨会导致 clearance 永远过不了阈值）。
       2) 否则若仍有 clearance >= soft_min 的近场轨：软接受降速跟轨（soft_accept）。
-      3) 再否则原地旋转探路；rotate_sign 由 BEV 空旷度 + goal 侧写入。
+      3) 再否则原地旋转探路；rotate_sign 先看 NavDP 最优候选的偏转方向，
+         无明确偏转时退回 BEV 空旷度 + goal 侧。
+    memory_occ: 近场障碍记忆栅格（补脚下盲区）。注意：仅当本次判定“不旋转”时才并入，
+      不参与全拒/旋转判定，避免原地转时侧方障碍长期占据记忆导致永远全拒。
     fallback_clearance_eps 保留兼容。
     """
     mode = str(mode).strip().lower()
@@ -397,6 +512,7 @@ def rerank_trajectories(
         "front_clearance": 0.0,
         "force_forward": False,
         "soft_accept": False,
+        "long_follow": False,
     }
 
     if mode == "raw":
@@ -423,19 +539,34 @@ def rerank_trajectories(
         res=bev_res,
         x_max=bev_x_max,
         y_half=bev_y_half,
+        cam_height=cam_height,
     )
+    # 近场障碍记忆：只在“判断能否向前开”时并入（补脚下盲区）。
+    # 先只用当前帧判定是否旋转：若当前帧就已全拒，走旋转逻辑，此时忽略记忆，
+    # 避免侧方障碍长期驻留记忆导致永远全拒死锁。
+    bev_mem = fuse_occ(bev, memory_occ) if memory_occ is not None else bev
     clearances = clearances_for_trajectories(
         trajs,
         bev,
         robot_geom,
         x_horizon=float(clearance_horizon),
     )
+    cur_survivors = int((clearances >= float(clearance_min)).sum())
+    if cur_survivors > 0 and memory_occ is not None:
+        # 当前帧有可走轨 → 用含记忆的 clearance 再做一次硬拒/选轨，防止撞脚下盲区障碍
+        clearances = clearances_for_trajectories(
+            trajs,
+            bev_mem,
+            robot_geom,
+            x_horizon=float(clearance_horizon),
+        )
     rejected_mask = clearances < float(clearance_min)
     survivors = np.flatnonzero(~rejected_mask)
     debug["n_reject"] = int(rejected_mask.sum())
     debug["n_survivor"] = int(survivors.size)
     debug["max_clearance"] = float(np.max(clearances)) if n > 0 else 0.0
-    front_clear = front_corridor_clearance(bev)
+    debug["bev_occ_cells"] = int(bev.occ.sum())
+    front_clear = front_corridor_clearance(bev_mem)
     debug["front_clearance"] = float(front_clear)
 
     if survivors.size == 0:
@@ -479,9 +610,40 @@ def rerank_trajectories(
                 debug=debug,
             )
 
-        # 前方仍堵且无软接受候选：只原地旋转探路
+        # 全拒且前方窄走廊本身空旷（无真实障碍），但候选轨近场仍采不到点：
+        # 这种情况原地转没用（转完还是看不到），跟随 NavDP 长轨迹更划算。
+        spans = np.max(np.linalg.norm(trajs[:, :, :2], axis=2), axis=1)
+        long_ok = spans >= float(follow_min_span)
+        if float(front_clear) >= float(front_free_min) and bool(np.any(long_ok)):
+            idxs = np.flatnonzero(long_ok)
+            chosen_idx = _pick_among(
+                idxs, values, clearances, fused_scores, mode, alpha, beta
+            )
+            debug["fallback"] = True
+            debug["rotate"] = False
+            debug["soft_accept"] = True
+            debug["long_follow"] = True
+            debug["chosen_clearance"] = float(clearances[chosen_idx])
+            return RerankResult(
+                traj_cam=np.asarray(trajs[chosen_idx]),
+                chosen_idx=chosen_idx,
+                clearances=clearances,
+                fused_scores=fused_scores,
+                rejected_mask=rejected_mask,
+                v_max_scale=float(max(0.0, min(1.0, fallback_v_scale))),
+                debug=debug,
+            )
+
+        # 前方仍堵且无软接受候选：原地旋转探路
         chosen_idx = int(np.argmax(clearances))
-        rotate_sign = preferred_rotate_sign(bev, goal_y=goal_y)
+        # 旋转方向优先级：
+        #   1) NavDP 最优候选的偏转方向（它知道该往哪绕）
+        #   2) 目标方位（goal_y 明显偏一侧时朝目标转，避免转身背离目标）
+        #   3) 最后才用 BEV 左右空旷度
+        rotate_sign = navdp_traj_rotate_sign(trajs, values, min_turn_deg=6.0)
+        debug["nav_rotate_sign"] = int(rotate_sign)
+        if rotate_sign == 0:
+            rotate_sign = preferred_rotate_sign(bev, goal_y=goal_y)
         fused_scores[chosen_idx] = float(clearances[chosen_idx])
         debug["fallback"] = True
         debug["rotate"] = True

@@ -48,6 +48,20 @@
 - 前置与 `/cmd_vel` 约定同 PointGoal / ImageGoal
 - 启动命令：`./run_navdp_mixgoal_client.sh --goal_x 4.0 --goal_y 1.5 --goal_image docs/imgs/goal1.png --port 8888 --speed 0.4`
 
+## X-NavDP PointGoal 客户端（大棚）
+- server：`./run_xnavdp_policy_server.sh [--port 19999] [--embodiment wheeled]`
+  - 独立于 Isaac Lab，只需 conda navdp 环境；默认 checkpoint 为
+    `~/agri_navdp/NavDP/baselines/x-navdp/checkpoints/x-navdp_posttrain.ckpt`
+  - 大棚 TomatoBot 是差速车，embodiment 必须用 `wheeled`
+  - 停止：`curl -X POST http://127.0.0.1:<port>/shutdown`
+- 客户端：`./run_xnavdp_pointgoal_client.sh --goal_x <x> --goal_y <y> [--port 19999]`
+  - 与 NavDP 客户端同一节点，通过 `--server_backend xnavdp` 切换后端
+  - 默认把 `/odom` 位姿（base + xyzw 四元数）发给 server，启用 X-NavDP 的
+    temporal guidance / stuck 检测；加 `--no-xnavdp_guidance` 则只发 RGB-D + 目标
+  - MPC、C1 安全重排、到达判定与 NavDP 客户端完全一致
+- 前置与 `/cmd_vel` 约定同 NavDP PointGoal
+- 单集端到端验证：`python tools/xnavdp_e2e_single.py --pairs <npy> --index <k> --port 19999`
+
 ## TEB baseline（与 NavDP 隔离，无地图局部规划）
 - 独立包：`src/tomato_bot_nav2_baseline`（不改场景、不改 NavDP）
 - 无 SLAM / AMCL / 全局规划：depth→`/scan` 滚窗局部代价地图 + odom 直线参考路径 + TEB（`teb_local_planner` Nav2 插件）

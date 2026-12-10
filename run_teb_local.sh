@@ -55,14 +55,39 @@ fi
 source "/opt/ros/${ROS_DISTRO}/setup.bash"
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/install/setup.bash"
-# 强制 FastRTPS：用户 ~/.profile 常设 RMW=cyclonedds + ROS_LOCALHOST_ONLY=1，
-# 重启 TEB 时易触发 “Failed to find a free participant index for domain 0”，
-# 进而 teb_local_client 创建节点失败。仿真侧 /dev/shm 也多为 fastrtps_*。
-if [ "${RMW_IMPLEMENTATION:-}" != "rmw_fastrtps_cpp" ]; then
-  log_warn "检测到 RMW_IMPLEMENTATION=${RMW_IMPLEMENTATION:-unset}，TEB baseline 强制改为 rmw_fastrtps_cpp"
+# DDS 必须和仿真侧完全一致，否则两边分属不同 DDS 域：
+# TEB 收不到 /odom 和 /camera/points，client 收不到位姿，
+# 表现为“打印完目标后静默卡住”。更糟的是 fastrtps 会抢占 UDP 7400，
+# 让 cyclonedds 报 “Failed to find a free participant index for domain 0”。
+# 因此以正在运行的 gzserver 为准，而不是硬写某种 RMW。
+SIM_RMW=""
+for _p in $(pgrep -f 'gzserver ' 2>/dev/null); do
+  _v="$(tr '\0' '\n' < "/proc/$_p/environ" 2>/dev/null \
+        | sed -n 's/^RMW_IMPLEMENTATION=//p' | head -1)"
+  if [ -n "$_v" ]; then SIM_RMW="$_v"; break; fi
+done
+if [ -n "$SIM_RMW" ] && [ "${RMW_IMPLEMENTATION:-}" != "$SIM_RMW" ]; then
+  log_info "对齐仿真侧 DDS：${RMW_IMPLEMENTATION:-unset} -> ${SIM_RMW}"
+  export RMW_IMPLEMENTATION="$SIM_RMW"
 fi
-export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
-unset CYCLONEDDS_URI || true
+export RMW_IMPLEMENTATION="${RMW_IMPLEMENTATION:-rmw_fastrtps_cpp}"
+# CycloneDDS 默认 MaxAutoParticipantIndex=10，仿真侧(Gazebo/RViz/RSP)
+# 已占去大半；TEB 再起 6 个节点就会报
+# “Failed to find a free participant index for domain 0”。
+# 保留原 URI 的网卡设置(eth0)，只把上限抬到 32。
+case "${RMW_IMPLEMENTATION}" in
+  *cyclonedds*)
+    if [ -n "${CYCLONEDDS_URI:-}" ]; then
+      if ! printf '%s' "$CYCLONEDDS_URI" | grep -q MaxAutoParticipantIndex; then
+        # Discovery 必须放在 <Domain> 内部（CYCLONEDDS 0.10 schema）
+        export CYCLONEDDS_URI="${CYCLONEDDS_URI%</Domain></CycloneDDS>}<Discovery><ParticipantIndex>auto</ParticipantIndex><MaxAutoParticipantIndex>32</MaxAutoParticipantIndex></Discovery></Domain></CycloneDDS>"
+      fi
+    fi
+    ;;
+esac
+# 注意：不要 unset CYCLONEDDS_URI —— cyclonedds 靠它选网卡(eth0)，
+# 去掉后会退化到 lo（非多播），反而连不上。fastrtps 下该变量无影响。
+log_info "RMW_IMPLEMENTATION=${RMW_IMPLEMENTATION}"
 
 if ! ros2 pkg prefix teb_local_planner >/dev/null 2>&1; then
   log_error "未找到 teb_local_planner。"
